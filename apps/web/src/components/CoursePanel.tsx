@@ -76,6 +76,7 @@ export function CoursePanel() {
   const [dateFilter, setDateFilter] = useState<string>('')
   const [courseFilter, setCourseFilter] = useState<string>('')
   const [listErrorMessage, setListErrorMessage] = useState<string>('')
+  const [isReadOnlySnapshot, setIsReadOnlySnapshot] = useState<boolean>(false)
   const [isLoading, setIsLoading] = useState<boolean>(true)
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false)
   const [downloadStates, setDownloadStates] = useState<Record<string, DownloadButtonState>>({})
@@ -118,7 +119,9 @@ export function CoursePanel() {
         setPreviewMessage('')
       })
 
-      const detail = await getCourseDetail(courseKey)
+      const detail = await getCourseDetail(courseKey, (stale) => {
+        if (stale) setIsReadOnlySnapshot(true)
+      })
 
       if (detailRequestIdRef.current !== requestId) {
         return
@@ -202,7 +205,7 @@ export function CoursePanel() {
         semester: semesterFilter || undefined,
         date: dateFilter || undefined,
         course_name: courseFilter || undefined,
-      })
+      }, setIsReadOnlySnapshot)
 
       if (listRequestIdRef.current !== requestId) {
         return
@@ -562,7 +565,18 @@ export function CoursePanel() {
             </motion.div>
           </div>
 
-          {listErrorMessage ? <div className="detailNotice detailNotice--error">{listErrorMessage}</div> : null}
+          {isReadOnlySnapshot ? (
+            <div className="detailNotice">
+              后端暂不可用，当前显示 R2 保存的课程快照（只读，可能不是最新数据）。
+            </div>
+          ) : null}
+          {listErrorMessage ? (
+            <div className="detailNotice detailNotice--error">
+              {listErrorMessage}
+              {' '}
+              <a href="/share">改用独立笔记浏览（不依赖 ClassFlow 后端）</a>
+            </div>
+          ) : null}
 
           <div className="tableWrap tableWrap--list">
             <table className="table">
