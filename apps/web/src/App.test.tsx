@@ -280,6 +280,49 @@ describe('App', () => {
     vi.unstubAllGlobals()
   })
 
+  it('后端课程库离线时直接从 GitHub 已发布笔记阅读，恢复后可回到完整课程库', async () => {
+    let backendOnline = false
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const requestUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (requestUrl.startsWith('/api/v1/courses') && !backendOnline) {
+        return new Response('temporary backend error', { status: 502 })
+      }
+      if (requestUrl === '/public/notes/tree') {
+        return new Response(JSON.stringify({
+          files: [{
+            course: '流行病学',
+            kind: 'Notes',
+            name: '11.30-病例对照.md',
+            path: '流行病学/Notes/11.30-病例对照.md',
+          }],
+        }), { status: 200 })
+      }
+      if (requestUrl.startsWith('/public/notes/file?')) {
+        return new Response('# 病例对照研究\nGitHub 原始笔记内容', { status: 200 })
+      }
+      return buildMockResponse(input)
+    })
+
+    render(<App />)
+    fireEvent.click(screen.getAllByRole('button', { name: '课程库' })[0])
+
+    await waitFor(() => {
+      expect(screen.getByText(/已切换到 GitHub 已发布笔记/)).toBeInTheDocument()
+    })
+    expect((await screen.findAllByText('流行病学')).length).toBeGreaterThan(0)
+    await waitFor(() => {
+      expect(document.querySelector('.sharePreview')?.textContent).toContain('GitHub 原始笔记内容')
+    })
+    expect(fetchMock.mock.calls.some(([input]) => String(input) === '/public/notes/tree')).toBe(true)
+
+    backendOnline = true
+    fireEvent.click(screen.getByRole('button', { name: '重新连接完整课程库' }))
+    await waitFor(() => {
+      expect(screen.getByText('课程 ASR 与 Notes')).toBeInTheDocument()
+      expect(screen.queryByText(/已切换到 GitHub 已发布笔记/)).not.toBeInTheDocument()
+    })
+  })
+
   it('应该渲染任务列表并切换到课程库', async () => {
     render(<App />)
 

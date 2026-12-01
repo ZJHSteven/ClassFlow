@@ -34,17 +34,12 @@ async function readErrorMessage(response: Response): Promise<string> {
   return message
 }
 
-async function readJson<T>(
-  input: RequestInfo | URL,
-  init?: RequestInit,
-  onSnapshotStatus?: (isStale: boolean) => void,
-): Promise<T> {
+async function readJson<T>(input: RequestInfo | URL, init?: RequestInit): Promise<T> {
   const response = await fetch(input, init)
   if (!response.ok) {
     throw new Error(await readErrorMessage(response))
   }
 
-  onSnapshotStatus?.(response.headers.get('x-classflow-data-source') === 'r2-fallback')
   return (await response.json()) as T
 }
 
@@ -207,26 +202,18 @@ export async function deleteTask(taskId: string): Promise<void> {
   })
 }
 
-export function listCourses(
-  filters: CourseFilters,
-  onSnapshotStatus?: (isStale: boolean) => void,
-): Promise<CourseSummary[]> {
+export function listCourses(filters: CourseFilters): Promise<CourseSummary[]> {
   return readJson<CourseSummary[]>(
     `/api/v1/courses${buildQuery([
       ['semester', filters.semester],
       ['date', filters.date],
       ['course_name', filters.course_name],
     ])}`,
-    undefined,
-    onSnapshotStatus,
   )
 }
 
-export function getCourseDetail(
-  courseKey: string,
-  onSnapshotStatus?: (isStale: boolean) => void,
-): Promise<CourseDetail> {
-  return readJson<CourseDetail>(`/api/v1/courses/${encodeURIComponent(courseKey)}`, undefined, onSnapshotStatus)
+export function getCourseDetail(courseKey: string): Promise<CourseDetail> {
+  return readJson<CourseDetail>(`/api/v1/courses/${encodeURIComponent(courseKey)}`)
 }
 
 export async function getCourseMarkdown(courseKey: string): Promise<string> {

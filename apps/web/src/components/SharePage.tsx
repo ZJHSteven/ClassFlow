@@ -15,7 +15,9 @@ function sortFiles(left: PublicNoteFile, right: PublicNoteFile) {
   return left.name.localeCompare(right.name, 'zh-CN', { numeric: true })
 }
 
-export function SharePage() {
+// 同一个已发布笔记库既可以独立打开 /share，也可以在主课程库后端离线时嵌入。
+// 数据仍直接来自现有 GitHub 公开仓库，不复制 Markdown 到 R2。
+export function SharePage({ embedded = false }: { embedded?: boolean } = {}) {
   const [files, setFiles] = useState<PublicNoteFile[]>([])
   const [selectedCourse, setSelectedCourse] = useState('')
   const [kind, setKind] = useState<PublicKind>('Notes')
@@ -99,8 +101,8 @@ export function SharePage() {
   const selectedFile = files.find((file) => file.path === selectedPath)
 
   return (
-    <div className="shell shareShell">
-      <header className="hero shareHero">
+    <div className={embedded ? 'shareShell' : 'shell shareShell'}>
+      {!embedded ? <header className="hero shareHero">
         <div className="hero__eyebrow">ClassFlow / Shared Notes</div>
         <div className="hero__content">
           <div>
@@ -113,7 +115,7 @@ export function SharePage() {
             <span>GitHub 同步源</span>
           </div>
         </div>
-      </header>
+      </header> : null}
 
       <main className="shareLibrary">
         {error ? <div className="detailNotice detailNotice--error">{error}</div> : null}

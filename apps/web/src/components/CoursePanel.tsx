@@ -32,6 +32,7 @@ import { downloadBlob, downloadWithProgress } from '../downloads'
 import { formatBytes, formatPercent, formatSpeed, normalizePercent } from '../progress'
 import { useResponsiveDetailNavigation } from '../responsiveDetailNavigation'
 import type { CourseDetail, CourseSummary } from '../types'
+import { SharePage } from './SharePage'
 
 interface DownloadButtonState {
   status: 'idle' | 'downloading' | 'succeeded' | 'failed'
@@ -76,7 +77,8 @@ export function CoursePanel() {
   const [dateFilter, setDateFilter] = useState<string>('')
   const [courseFilter, setCourseFilter] = useState<string>('')
   const [listErrorMessage, setListErrorMessage] = useState<string>('')
-  const [isReadOnlySnapshot, setIsReadOnlySnapshot] = useState<boolean>(false)
+  // GitHub 是已发布笔记的独立阅读源；后端离线时不需要 R2 二次复制正文。
+  const [showPublishedLibrary, setShowPublishedLibrary] = useState<boolean>(false)
   const [isLoading, setIsLoading] = useState<boolean>(true)
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false)
   const [downloadStates, setDownloadStates] = useState<Record<string, DownloadButtonState>>({})
@@ -119,9 +121,7 @@ export function CoursePanel() {
         setPreviewMessage('')
       })
 
-      const detail = await getCourseDetail(courseKey, (stale) => {
-        if (stale) setIsReadOnlySnapshot(true)
-      })
+      const detail = await getCourseDetail(courseKey)
 
       if (detailRequestIdRef.current !== requestId) {
         return
@@ -205,7 +205,7 @@ export function CoursePanel() {
         semester: semesterFilter || undefined,
         date: dateFilter || undefined,
         course_name: courseFilter || undefined,
-      }, setIsReadOnlySnapshot)
+      })
 
       if (listRequestIdRef.current !== requestId) {
         return
@@ -516,6 +516,31 @@ export function CoursePanel() {
     detailNavigation.openDetailPage(courseKey)
   }
 
+  // 无法拉取课程目录时，直接展示原有 GitHub 笔记库，而不是停在空白错误页。
+  // 只显示已发布的 Audio/Notes；未发布内容与任务操作仍须等待后台恢复。
+  const backendUnavailable = !isLoading && courses.length === 0 && Boolean(listErrorMessage)
+  if (backendUnavailable || showPublishedLibrary) {
+    return (
+      <section className="panel">
+        <div className="detailNotice">
+          {backendUnavailable
+            ? 'ClassFlow 后端暂时不可用，已切换到 GitHub 已发布笔记（只读，不包含未发布课程）。'
+            : '正在直接读取 GitHub 已发布笔记；此页面不依赖 ClassFlow 后端。'}
+          <button
+            type="button"
+            onClick={() => {
+              setShowPublishedLibrary(false)
+              void loadCourses({ blocking: true, refreshDetail: true })
+            }}
+          >
+            重新连接完整课程库
+          </button>
+        </div>
+        <SharePage embedded />
+      </section>
+    )
+  }
+
   return (
     <section className="panel" ref={detailNavigation.panelRef}>
       <div className={`panel__grid ${detailNavigation.isDetailPageOpen ? 'panel__grid--detail-page' : 'panel__grid--list-page'}`}>
@@ -565,18 +590,12 @@ export function CoursePanel() {
             </motion.div>
           </div>
 
-          {isReadOnlySnapshot ? (
-            <div className="detailNotice">
-              后端暂不可用，当前显示 R2 保存的课程快照（只读，可能不是最新数据）。
-            </div>
-          ) : null}
-          {listErrorMessage ? (
-            <div className="detailNotice detailNotice--error">
-              {listErrorMessage}
-              {' '}
-              <a href="/share">改用独立笔记浏览（不依赖 ClassFlow 后端）</a>
-            </div>
-          ) : null}
+          <div className="detailNotice">
+            <button type="button" onClick={() => setShowPublishedLibrary(true)}>
+              直接阅读 GitHub 已发布笔记（不依赖后端）
+            </button>
+          </div>
+          {listErrorMessage ? <div className="detailNotice detailNotice--error">{listErrorMessage}</div> : null}
 
           <div className="tableWrap tableWrap--list">
             <table className="table">

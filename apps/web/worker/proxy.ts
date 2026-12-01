@@ -1,6 +1,5 @@
 import MarkdownIt from 'markdown-it'
 import markdownItCjkFriendly from 'markdown-it-cjk-friendly'
-import { isCacheableCourseRead, withCourseReadFallback } from './courseReadCache'
 import {
   deletePushSubscription,
   dispatchStageEvent,
@@ -805,16 +804,6 @@ export async function handleWorkerRequest(request: Request, env: WorkerEnv): Pro
   const pushResponse = await handlePushApiRequest(request, env)
   if (pushResponse) {
     return pushResponse
-  }
-
-  // Course reading must remain available from a private R2 snapshot when
-  // the N1/CampusBox backend or its Tunnel is temporarily offline.
-  // This applies only to GETs, never to SmartClass login, retries or writes.
-  if (isCacheableCourseRead(request)) {
-    return withCourseReadFallback(request, env.ARTIFACTS, async () => {
-      const directArtifact = await tryHandlePublicArtifactRequest(request, env)
-      return directArtifact ?? proxyApiRequest(request, env)
-    })
   }
 
   const publicArtifactResponse = await tryHandlePublicArtifactRequest(request, env)
