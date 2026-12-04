@@ -1,3 +1,25 @@
+# ExecPlan｜2026-12-04 晚：ClassFlow Windows 轻量化与 R2 完整退役
+
+**已确定的产品决策（不再按 N1/N100 的旧限制设计）**
+
+1. `D:\Workspace\ClassFlow` 永远是开发仓库；Windows 正式应用运行在 `D:\App\ClassFlow`，生产数据另置可备份的 `D:\AppData\ClassFlow\production`，改动须先测试后部署，绝不直接在开发树常驻。
+2. 控制面轻量常驻：健康/API/任务状态/触发器；扫描和登录保活职责分离；课表驱动的缺录播巡检上线，遵守每课及每日期 `smartclass_expected`/`smartclass_disabled_dates`，避免实验课假阳性。
+3. 下载、FFmpeg、ASR、课内 Markdown、Archive/Notes 和 Github 发布归独立按需 Worker，任务跑完主动退出；跨进程事务/恢复、唯一执行者和清理机制不得牺牲可靠性。接受冷启动，不接受因定时器重复启动导致双写。
+4. WebPush 留在 Cloudflare Worker，订阅迁离 R2 到 D1（避免整份 JSON 并发覆盖）；摘要邮件继续走已经部署的 Cloudflare Email Worker，通知只保留课程/阶段/结果/简短错误，消除重复样板话。
+5. 所有现役与新增 R2 Course Artifact 按内容验证迁到 Windows Local；旧 GitHub 发布的 Notes/Audio 保留离线阅读，在线 ASR/课程浏览从 Windows 后端经 Cloudflare Tunnel 获取；校内无效回源绝不继续用。最终移除 Worker `ARTIFACTS` 读取/写入/订阅依赖并安全清桶。
+6. SQLite 只作为任务/课程/Notes 状态和必要索引：历史 ASR 结构化 JSON 导出本地 Markdown/索引后再迁 RecordHub（需要验证 RecorderHub 接口，不可猜）；录音和时间轴由 RecordHub 接管，课程本地保留 ASR Markdown、Notes Markdown、摘要 Markdown；不重复永久保存 MP4/M4A。
+7. Windows Mihomo `TMU` 已通过控制 API 验证选择 `DIRECT`。新并发以网速/磁盘/ASR Gateway 负载自适应，不能无限开线程或连接；失败任务在 Windows 正式单主部署后按可恢复性逐条补跑。
+8. 迁移 N100 必须：成功构建并测试 Release→受审核的用户级 Scheduled Task 或服务托管→完成 Windows Artifact/delta/SQLite 一致性验收→冻结 N100→唯一 Windows 实例→Tunnel ingress/DNS→API/Notes/邮件/Push/补跑测试→可回滚观察后才退役 N100；不可绕过先前管理员审批 DENY。
+
+**执行顺序**
+
+- A（当前）：只读确认现状、源代码分层、Windows 与 N100 进程状态、RecordHub 兼容、存储/R2 源清单；复核登录/课表/通知等边界。
+- B：编写可独立执行、可测试的轻量控制层/按需 Worker 与资源配额，先让二者在测试库并行验收。先修任务状态提前成功和本地 Artifact 安全性。
+- C：分离并精简持久化、通知模板，部署 D1 WebPush/移除 R2 前先后向兼容并迁完旧状态；建设 CI。
+- D：Windows 正式生产的用户级守护/单实例与 crash recovery；新旧数据清单/元数据对账；单主切换和失败任务补跑。
+
+**当前不可跳过的阻断**：`adminreq` 之前 DENY NSSM 以未受审服务脚本创建持久管理员服务；可以走合法、受审且满足自启动条件的计划任务方案，但不得绕过安全流程。RecordHub 的导入契约尚未核验，不能据此删除现有 ASR JSON。N100 正式运行时不得开启 Windows 第二个采集端。
+
 # 2026-12-04：ClassFlow 校外验证与 Windows 生产迁移计划
 
 - 校外阿里云服务器真实直连 Smart Class 普通 MP4 已通过；旧录像若校内外均 404，不能据此推断外网解禁日期。
