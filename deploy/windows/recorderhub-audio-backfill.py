@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import datetime as dt
 import hashlib
 import math
@@ -41,6 +42,32 @@ RECORDERHUB_EXE = Path(r"D:\Workspace\RecorderHub\target\release\recorderhub.exe
 RECORDERHUB_ROOT = Path(r"D:\Recordings\RecorderHub")
 GATEWAY_TOKEN = Path(r"D:\App\CapsWriterGateway\gateway.token")
 BASE_URL = "http://127.0.0.1:6017"
+
+
+@contextmanager
+def single_audio_backfill(root: Path):
+    """Win32内核跨进程锁；手工/Daemon并发启动不能重复导入同一段音轨。
+
+    与仅看.lock文件是否存在相比，内核锁在进程意外退出后自动释放。
+    唯一写权限是本机ClassFlow生产根目录，锁内不保存token。
+    """
+    import msvcrt
+
+    path = root / "tmp/recorderhub-audio-one-process.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as descriptor:
+        descriptor.seek(0)
+        try:
+            msvcrt.locking(descriptor.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            print("SKIP_AUDIO_ALREADY_RUNNING", flush=True)
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            descriptor.seek(0)
+            msvcrt.locking(descriptor.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def sha_file(path: Path) -> str:
@@ -307,6 +334,14 @@ def main() -> int:
     parser.add_argument("--gateway", default=BASE_URL)
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
+    with single_audio_backfill(args.root) as acquired:
+        if not acquired:
+            return 0
+        return _run_once(args)
+
+
+def _run_once(args: argparse.Namespace) -> int:
+    """持有本机唯一跨进程锁后，才允许修改补齐队列或提交GPU任务。"""
     db = sqlite3.connect(args.root / "data/classflow.db", timeout=20)
     db.row_factory = sqlite3.Row
     try:

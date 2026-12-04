@@ -9,8 +9,10 @@ ClassFlow“等待现有课程安全结束后”的一次性用户态Release切�
   检查点与已完成的课稿，造成新的损坏。
 
 该脚本不是新的Windows计划任务，不常驻系统服务。运行一次后会：
-  1. 只读检查SQLite，直到没有 pending/running 任务、没有生成中的Notes；
-  2. 检查本机只有ClassFlow-Daemon一个backend.exe，没有课程Worker；
+  1. 只读检查SQLite，直到没有 pending/running 课程任务；
+     Notes允许继续生成，但必须有持久Archive conversation ID可恢复；
+  2. 检查本机只有ClassFlow-Daemon一个backend.exe，没有任何其它Backend
+     子进程（含下载、Notes或通知housekeeping）；
   3. 对照新Release SHA256及--help；
   4. 在本机做生产SQLite在线backup+旧exe备份；
   5. 停止唯一的计划任务、替换可执行文件、启动、验证HTTP健康及唯一任务；
@@ -47,15 +49,20 @@ $python='D:\App\uv\python\bin\python.exe'
 
 function Get-ProductionIdle {
     # 注意：这里的连接是SQLite只读URI，不会修改当前正在执行的任务状态。
-    $sql="import sqlite3,sys;c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True);print(c.execute('SELECT count(*) FROM tasks WHERE status IN (?,?)',('pending','running')).fetchone()[0]);print(c.execute('SELECT count(*) FROM lecture_notes WHERE status IN (?,?,?)',('pending','generating','publishing')).fetchone()[0])"
+    $sql="import sqlite3,sys;c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True);print(c.execute('SELECT count(*) FROM tasks WHERE status IN (?,?)',('pending','running')).fetchone()[0]);print(c.execute('SELECT count(*) FROM lecture_notes WHERE status IN (?,?,?)',('pending','generating','publishing')).fetchone()[0]);print(c.execute('SELECT count(*) FROM lecture_notes WHERE status=? AND (conversation_id IS NULL OR trim(conversation_id)=?)',('generating','')).fetchone()[0])"
     $counts=@(& $python -c $sql $sqlite)
-    if($LASTEXITCODE -ne 0 -or $counts.Count -ne 2){throw 'SQLite read-only idle query failed'}
-    $workers=@(Get-CimInstance Win32_Process -Filter "Name='backend.exe'" | Where-Object{$_.CommandLine -match '--course-worker'})
+    if($LASTEXITCODE -ne 0 -or $counts.Count -ne 3){throw 'SQLite read-only idle query failed'}
+    $workers=@(Get-CimInstance Win32_Process -Filter "Name='backend.exe'" | Where-Object{
+        # 旧Daemon是唯一获准保留的生产进程；如果Notes/邮件housekeeping正在
+        # 运行，不能在它将外部结果提交至SQLite的一半途中重启服务。
+        $_.CommandLine -notmatch '--daemon'
+    })
     return [pscustomobject]@{
         ActiveTasks=[int]$counts[0]
         ActiveNotes=[int]$counts[1]
-        CourseWorkers=$workers.Count
-        Eligible=([int]$counts[0] -eq 0 -and [int]$counts[1] -eq 0 -and $workers.Count -eq 0)
+        UndurableGeneratingNotes=[int]$counts[2]
+        OtherBackendProcesses=$workers.Count
+        Eligible=([int]$counts[0] -eq 0 -and [int]$counts[2] -eq 0 -and $workers.Count -eq 0)
     }
 }
 
@@ -84,15 +91,20 @@ try{
         }
         if($i -eq 1 -or $i % 10 -eq 0){
             Write-Output ("IDLE_UPGRADE_WAIT "+$i+" tasks="+$state.ActiveTasks+
-                          " notes="+$state.ActiveNotes+" workerProcesses="+$state.CourseWorkers)
+                          " notes="+$state.ActiveNotes+" nonDurableNotes="+
+                          $state.UndurableGeneratingNotes+" activeBackendChildren="+$state.OtherBackendProcesses)
         }
         Start-Sleep -Seconds $IntervalSeconds
     }
     if(-not $ready){throw 'Idle window not reached within configured bounded checks'}
-    if(Test-Path $oldExe -or Test-Path $backupDb){throw 'Rollback filename collision; refusing overwrite'}
+    if((Test-Path $oldExe) -or (Test-Path $backupDb)){throw 'Rollback filename collision; refusing overwrite'}
     $help=(& $next --help) -join ' '
-    if($LASTEXITCODE -ne 0 -or $help -notmatch 'CLASSFLOW_RECORDERHUB_AUDIO_SCRIPT' -or
-       $help -notmatch 'CLASSFLOW_CANONICAL_MARKDOWN_SCRIPT'){
+    $helpExitCode=$LASTEXITCODE
+    $hasAudioHelp=$help.Contains('CLASSFLOW_RECORDERHUB_AUDIO_SCRIPT')
+    $hasCanonicalHelp=$help.Contains('CLASSFLOW_CANONICAL_MARKDOWN_SCRIPT')
+    Write-Output ('IDLE_UPGRADE_HELP_PREFLIGHT exit='+$helpExitCode+
+                  ' audio='+$hasAudioHelp+' canonical='+$hasCanonicalHelp)
+    if($helpExitCode -ne 0 -or -not $hasAudioHelp -or -not $hasCanonicalHelp){
         throw 'Candidate Release CLI-help missing required RecorderHub/Canonical migration capabilities'
     }
     $oldHash=(Get-FileHash $app -Algorithm SHA256).Hash

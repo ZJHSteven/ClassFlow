@@ -31,7 +31,7 @@ class CanonicalTests(unittest.TestCase):
         self.db.execute(
             """CREATE TABLE tasks (
                  course_key TEXT,merged_markdown_path TEXT,status TEXT,
-                 date TEXT
+                 date TEXT,id TEXT,transcript_text TEXT
                )"""
         )
         self.db.execute(
@@ -45,11 +45,11 @@ class CanonicalTests(unittest.TestCase):
         self.asr = self.artifacts / self.course / "course.md"
         self.asr.write_bytes(b"# ASR original transcript\nAll three segments")
         self.db.executemany(
-            "INSERT INTO tasks VALUES (?,?,?,?)",
+            "INSERT INTO tasks VALUES (?,?,?,?,?,?)",
             [
-                ("one-course", self.course + "/course.md", "succeeded", "2026-12-04"),
-                ("one-course", self.course + "/course.md", "succeeded", "2026-12-04"),
-                ("one-course", self.course + "/course.md", "succeeded", "2026-12-04"),
+                ("one-course", self.course + "/course.md", "succeeded", "2026-12-04", "seg-1", None),
+                ("one-course", self.course + "/course.md", "succeeded", "2026-12-04", "seg-2", None),
+                ("one-course", self.course + "/course.md", "succeeded", "2026-12-04", "seg-3", None),
             ],
         )
         self.notes = "# 中文笔记\n内容"
@@ -87,7 +87,7 @@ class CanonicalTests(unittest.TestCase):
 
     def test_incomplete_lecture_skipped_without_damaging_existing(self):
         self.db.execute(
-            "INSERT INTO tasks VALUES ('one-course',?, 'failed','2026-12-04')",
+            "INSERT INTO tasks VALUES ('one-course',?, 'failed','2026-12-04','missing',NULL)",
             (self.course + "/course.md",),
         )
         self.db.commit()
