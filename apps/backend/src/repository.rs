@@ -577,6 +577,48 @@ impl Repository {
             .collect())
     }
 
+    /// 守护进程只查询任务所属的「课程键」，不读取巨大的 transcript_json，
+    /// 因而即使 SQLite 中存有数百节旧转录，常驻内存也不会膨胀。
+    ///
+    /// running 也属于候选：原课程 Worker 意外退出可能留下 running。
+    /// 真正恢复该状态必须由拿到对应课程 OS 文件锁的子进程执行，不能由
+    /// Daemon 在其他课程仍运行时全局重置。
+    pub async fn list_runnable_course_keys(&self) -> AppResult<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT course_key FROM tasks WHERE status IN ('pending','running')
+             GROUP BY course_key ORDER BY MIN(created_at) ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|row| row.get::<String, _>("course_key")).collect())
+    }
+
+    /// 仅恢复已经通过文件锁确认“本课程没有其他 Worker”的运行中任务。
+    pub async fn normalize_interrupted_course(&self, course_key: &str) -> AppResult<u64> {
+        let result = sqlx::query(
+            "UPDATE tasks SET status='pending', stage='queued',
+                updated_at=?, progress_percent=NULL, transferred_bytes=NULL,
+                total_bytes=NULL, rate_bytes_per_sec=NULL, eta_seconds=NULL
+             WHERE course_key=? AND status='running'",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(course_key)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    pub async fn list_pending_ids_for_course(&self, course_key: &str) -> AppResult<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT id FROM tasks WHERE course_key=? AND status='pending'
+             ORDER BY created_at ASC",
+        )
+        .bind(course_key)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|row| row.get::<String, _>("id")).collect())
+    }
+
     /// 后端启动前把“上一次进程突然停止时残留的 running”归一化为 queued。
     ///
     /// systemd stop、主机重启或进程崩溃都不会有机会把数据库里的 running 清掉；如果直接
