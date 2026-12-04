@@ -10,7 +10,9 @@
 避免把逻辑写死在 `main` 导致集成测试很难启动完整应用。
 */
 
-use backend::{AppConfig, run_api_only, run_server, run_worker_once};
+use std::{collections::BTreeMap, path::Path};
+
+use backend::{AppConfig, AppError, run_api_only, run_server, run_worker_once};
 
 /// 该工具主要供定时计划任务和 Agent 调用，所以帮助文本必须与实现同步。
 /// 独立 Worker 与常驻 API 使用同一个 SQLite，但不能与旧 N100 生产双主。
@@ -30,13 +32,80 @@ const HELP: &str = r#"ClassFlow backend
   --help, -h      显示帮助
 
 数据与部署：
+  先读取当前工作目录 config/backend.env 与 config/windows-overrides.env，
+  再应用进程环境变量的显式覆盖值。无须常驻 PowerShell 包装进程。
   环境变量 CLASSFLOW_DB_URL、CLASSFLOW_SMARTCLASS_SESSION_FILE、
   CLASSFLOW_ARTIFACT_STORE_MODE、CLASSFLOW_LOCAL_ARTIFACT_ROOT 等见配置。
   正式生产程序安装在 D:\App\ClassFlow；源码在 D:\Workspace\ClassFlow。
+  D:\AppData\ClassFlow\production 目录需要 cutover-approved.flag 才允许启动，
+  防止 N100 仍为主服务器时被计划任务意外启动造成双写。
 "#;
 
-#[tokio::main]
-async fn main() -> Result<(), backend::AppError> {
+/// 仅识别 KEY=VALUE，不执行任何 Shell 或 PowerShell 插值。
+/// 同一 key 后加载的 Windows 覆盖前加载的原始业务配置。
+fn parse_config_env(contents: &str, values: &mut BTreeMap<String, String>) -> Result<(), AppError> {
+    for line in contents.lines() {
+        let line = line.trim_start_matches('\u{feff}').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| AppError::Config("本地环境配置包含格式错误的一行".into()))?;
+        if !key.starts_with("CLASSFLOW_")
+            || !key.bytes().all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == b'_')
+        {
+            return Err(AppError::Config("本地环境配置只允许 CLASSFLOW_* 变量".into()));
+        }
+        let value = value.trim();
+        let value = if value.len() >= 2
+            && ((value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\'')))
+        {
+            &value[1..value.len() - 1]
+        } else {
+            value
+        };
+        values.insert(key.to_string(), value.to_string());
+    }
+    Ok(())
+}
+
+/// 计划任务直接运行 backend.exe，无额外 PowerShell 常驻内存成本。
+///
+/// 安全边界：此函数必须在 tokio Runtime 创建前执行，此时尚无后台线程。
+/// Windows Rust 2024 将 set_var 标为 unsafe 是为避免多线程修改环境变量的数据竞争。
+fn bootstrap_private_config() -> Result<(), AppError> {
+    let working_dir = std::env::current_dir()?;
+    #[cfg(windows)]
+    if working_dir.to_string_lossy().trim_end_matches(['\\', '/'])
+        .eq_ignore_ascii_case(r"D:\AppData\ClassFlow\production")
+        && !working_dir.join("cutover-approved.flag").exists()
+    {
+        return Err(AppError::Config(
+            "尚未完成 N100→Windows 单主切换验收，拒绝启动生产实例".into(),
+        ));
+    }
+    let mut values = BTreeMap::new();
+    for name in ["backend.env", "windows-overrides.env"] {
+        let path = working_dir.join("config").join(name);
+        match std::fs::read_to_string(&path) {
+            Ok(contents) => parse_config_env(&contents, &mut values)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(AppError::Io(format!("读取本地配置失败 {}: {error}", path.display()))),
+        }
+    }
+    for (key, value) in values {
+        if std::env::var_os(&key).is_none() {
+            // SAFETY: 只在同步 main 中、Tokio/其他应用线程启动之前操作进程环境，
+            // 不执行外部命令、不打印凭据、不向机器级环境变量泄露认证信息。
+            unsafe { std::env::set_var(key, value); }
+        }
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), AppError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = match args.as_slice() {
         [] => "combined",
@@ -54,6 +123,15 @@ async fn main() -> Result<(), backend::AppError> {
             ));
         }
     };
+    bootstrap_private_config()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| AppError::Internal(format!("Tokio Runtime 初始化失败: {error}")))?;
+    runtime.block_on(async_main(mode))
+}
+
+async fn async_main(mode: &str) -> Result<(), AppError> {
     let config = AppConfig::from_env()?;
     match mode {
         "api" => run_api_only(config).await,
@@ -75,5 +153,25 @@ async fn main() -> Result<(), backend::AppError> {
             }
         }
         _ => run_server(config).await,
+    }
+}
+
+#[cfg(test)]
+mod bootstrap_tests {
+    use super::*;
+
+    #[test]
+    fn windows_config_overrides_linux_without_interpreting_shell_text() {
+        let mut variables = BTreeMap::new();
+        parse_config_env("CLASSFLOW_TASK_WORKER_COUNT=2\nCLASSFLOW_TEMP_ROOT=/linux/tmp\n", &mut variables)
+            .expect("源配置");
+        parse_config_env(
+            "CLASSFLOW_TASK_WORKER_COUNT=4\nCLASSFLOW_TEMP_ROOT=\"D:/AppData/Path With Space\"\nCLASSFLOW_TEST_VALUE=$(whoami)\n",
+            &mut variables,
+        ).expect("Windows 配置");
+        assert_eq!(variables.get("CLASSFLOW_TASK_WORKER_COUNT").map(String::as_str), Some("4"));
+        assert_eq!(variables.get("CLASSFLOW_TEMP_ROOT").map(String::as_str), Some("D:/AppData/Path With Space"));
+        assert_eq!(variables.get("CLASSFLOW_TEST_VALUE").map(String::as_str), Some("$(whoami)"));
+        assert!(parse_config_env("PATH=malicious", &mut variables).is_err());
     }
 }
