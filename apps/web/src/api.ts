@@ -276,7 +276,7 @@ export function getTaskArtifactUrl(taskId: string, artifactName: TaskArtifactNam
 }
 
 /**
- * 查询 N1 保存的 SmartClass Session 是否仍然有效。
+ * 查询 Windows ClassFlow Daemon 保存的 SmartClass Session 是否仍然有效。
  *
  * 这里只返回状态，不会把 Cookie / platform_token 之类的会话材料送到浏览器。
  */

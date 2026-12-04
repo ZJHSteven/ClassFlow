@@ -280,6 +280,13 @@ describe('App', () => {
     vi.unstubAllGlobals()
   })
 
+  it('首页只展示Windows自动采集和按需Worker，不再宣传旧油猴/N1方案', async () => {
+    render(<App />)
+    expect(screen.getByText('ClassFlow / Windows Daemon')).toBeInTheDocument()
+    expect(screen.getByText(/Windows 自动发现 SmartClass 新录播/)).toBeInTheDocument()
+    expect(screen.queryByText(/油猴脚本|N1 会每 10 分钟|Windows 浏览器桥/)).not.toBeInTheDocument()
+  })
+
   it('后端课程库离线时直接从 GitHub 已发布笔记阅读，恢复后可回到完整课程库', async () => {
     let backendOnline = false
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {

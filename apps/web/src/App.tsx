@@ -46,17 +46,17 @@ function App() {
         animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }}
         transition={{ duration: 0.42, ease: 'easeOut' }}
       >
-        <div className="hero__eyebrow">ClassFlow / Worker Console</div>
+        <div className="hero__eyebrow">ClassFlow / Windows Daemon</div>
         <div className="hero__content">
           <div>
             <h1>智慧课堂转写任务台</h1>
             <p>
-              统一查看油猴脚本推送进来的课程片段，追踪后台转写状态，并在课程库中直接预览合并稿。
+              Windows 自动发现 SmartClass 新录播，按需下载、转写并生成课堂笔记；可实时查看任务进度和课程归档。
             </p>
           </div>
           <div className="hero__badgeList">
-            <span>Rust 后端</span>
-            <span>Cloudflare Worker 代理</span>
+            <span>Windows Rust Daemon</span>
+            <span>Cloudflare Tunnel</span>
             <span>React 管理台</span>
           </div>
         </div>

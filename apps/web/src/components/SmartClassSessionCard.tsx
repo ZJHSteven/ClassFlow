@@ -1,7 +1,9 @@
 /**
  * SmartClass 会话状态与人工恢复卡。
  *
- * 长期采集完全运行在 N1 的纯 HTTP Session Manager 中；这个组件只承担两件事：
+ * 长期采集现在由 Windows 上的 ClassFlow Daemon 负责：
+ * 主进程自身定时查询 SmartClass，不依赖校园 N1/N100 盒子、油猴脚本或浏览器桥。
+ * 这个组件只承担两件事：
  *
  * 1. 告诉用户当前 Session 是健康、缺失还是已经过期。
  * 2. 真正需要人工介入时，提供“获取验证码 -> 输入凭据 -> 登录”的一次性入口。
@@ -139,8 +141,8 @@ export function SmartClassSessionCard() {
           <strong>{isAuthenticated ? 'SmartClass 已登录' : 'SmartClass 需要登录'}</strong>
           <p>
             {isAuthenticated
-              ? 'N1 会每 10 分钟自动检查新录播，无需再打开 Windows 浏览器桥。'
-              : status?.reason || '正在读取 N1 会话状态…'}
+              ? 'Windows ClassFlow 每 10 分钟自动检查新录播；有新任务时才启动下载和转写。'
+              : status?.reason || '正在读取 Windows ClassFlow 登录状态…'}
           </p>
         </div>
         <div className="smartClassSession__actions">
@@ -224,7 +226,7 @@ export function SmartClassSessionCard() {
           </div>
 
           <small className="smartClassSession__privacy">
-            凭据只用于本次 HTTPS 登录请求；浏览器不会保存密码，N1 只持久化登录 Session。
+            凭据只用于本次 HTTPS 登录请求；浏览器不会保存密码，Windows ClassFlow 只持久化登录 Session。
           </small>
         </form>
       ) : null}
