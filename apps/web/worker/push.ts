@@ -4,11 +4,10 @@
  * 设计目标：
  * 1. 浏览器只负责登记标准 PushSubscription，不接触 VAPID 私钥。
  * 2. ClassFlow backend 继续使用现有 stage_events outbox，并把高信号事件 POST 到 Worker。
- * 3. Worker 使用现有 ARTIFACTS R2 保存少量 subscription，避免为了单用户通知再引入一套 D1。
- * 4. 失效 endpoint（404/410）会自动从 R2 删除，避免后续持续报错。
+ * 3. 正式使用 D1 存储订阅：每个 endpoint 单独 upsert/delete，避免 R2 单 JSON 并发覆盖。
+ * 4. 迁移期允许在没有 PUSH_DB 时回退旧 R2；待正式 D1 读写/订阅迁移验收后清除旧路径。
  *
- * 当前是单用户自用系统，因此一个很小的 JSON 文档足够；如果未来变成多人产品，再迁移到
- * D1/Queues 会更合适。
+ * Worker 无需在 Windows 常驻；Windows 后端只提交状态事件，由 Cloudflare 推送。
  */
 import webpush from 'web-push'
 
@@ -18,10 +17,22 @@ const SUBSCRIPTIONS_KEY = '_system/web-push/subscriptions.v1.json'
 
 export interface PushEnv {
   ARTIFACTS?: R2BucketLike
+  PUSH_DB?: D1PushDatabase
   VAPID_PUBLIC_KEY?: string
   VAPID_PRIVATE_KEY?: string
   VAPID_SUBJECT?: string
   CLASSFLOW_PUBLIC_ORIGIN?: string
+}
+
+/** D1 绑定的可测试最小接口，开发测试不依赖 Cloudflare 运行时。 */
+export interface D1PushDatabase {
+  prepare(sql: string): {
+    bind(...params: Array<string | number | null>): {
+      all<T>(): Promise<{ results: T[] }>
+      first<T>(): Promise<T | null>
+      run(): Promise<{ meta?: { changes?: number } }>
+    }
+  }
 }
 
 export interface BrowserPushSubscriptionInput {
@@ -43,6 +54,17 @@ interface StoredPushSubscription extends BrowserPushSubscriptionInput {
 interface SubscriptionStore {
   version: 1
   subscriptions: StoredPushSubscription[]
+}
+
+interface PushRow {
+  id: string
+  endpoint: string
+  p256dh: string
+  auth: string
+  expiration_time: number | null
+  user_agent: string | null
+  created_at: string
+  updated_at: string
 }
 
 export interface StageEventWebhookPayload {
