@@ -11,6 +11,13 @@ binding = "ASSETS"
 binding = "ARTIFACTS"
 bucket_name = "classflow-artifacts"
 
+# Web Push 改为 D1 每设备独立写入，避免 R2 订阅整份 JSON 并发覆盖。
+# R2 binding 暂留仅供历史课程产物读取；所有 Local/delta 验收后单独删绑定。
+[[d1_databases]]
+binding = "PUSH_DB"
+database_name = "classflow-push"
+database_id = "50be957e-e466-401f-8635-e2d263a67f1f"
+
 # 课堂摘要只允许从固定的 ClassFlow 发件地址发送。收件 Gmail 不写入仓库，
 # 由生产 Worker secret SUMMARY_EMAIL_TO 提供。
 [[send_email]]
