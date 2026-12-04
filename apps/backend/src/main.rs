@@ -82,19 +82,30 @@ fn parse_config_env(contents: &str, values: &mut BTreeMap<String, String>) -> Re
 fn bootstrap_private_config() -> Result<(), AppError> {
     let working_dir = std::env::current_dir()?;
     #[cfg(windows)]
-    if {
-        // Windows 的长路径可能自动加上 \\?\ 前缀，不能通过字面字符串
-        // 比较判定“是否运行在生产目录”，否则可能绕过防双主哨兵。
+    {
+        // canonicalize 消除 Windows 长路径 \\?\ 前缀和普通路径写法的差异；
+        // 无论由任务计划还是终端调用，都不得从 APP 程序目录直接启动一个
+        // 意外使用默认 SQLite 路径的第二套生产后端。
         let actual = std::fs::canonicalize(&working_dir)?;
         let production = std::fs::canonicalize(r"D:\AppData\ClassFlow\production")?;
-        actual
+        let is_production_dir = actual
             .to_string_lossy()
-            .eq_ignore_ascii_case(&production.to_string_lossy())
-    } && !working_dir.join("cutover-approved.flag").exists()
-    {
-        return Err(AppError::Config(
-            "尚未完成 N100→Windows 单主切换验收，拒绝启动生产实例".into(),
-        ));
+            .eq_ignore_ascii_case(&production.to_string_lossy());
+        let exe = std::fs::canonicalize(std::env::current_exe()?)?;
+        let expected_exe = std::fs::canonicalize(r"D:\App\ClassFlow\backend.exe").ok();
+        let is_production_exe = expected_exe.as_ref().is_some_and(|expected| {
+            exe.to_string_lossy().eq_ignore_ascii_case(&expected.to_string_lossy())
+        });
+        if is_production_exe && !is_production_dir {
+            return Err(AppError::Config(
+                "正式 ClassFlow 可执行文件必须从指定的生产数据目录启动，拒绝隐式创建第二份 SQLite".into(),
+            ));
+        }
+        if is_production_dir && !working_dir.join("cutover-approved.flag").exists() {
+            return Err(AppError::Config(
+                "尚未完成 N100→Windows 单主切换验收，拒绝启动生产实例".into(),
+            ));
+        }
     }
     let mut values = BTreeMap::new();
     for name in ["backend.env", "windows-overrides.env"] {
