@@ -32,6 +32,8 @@ const HELP: &str = r#"ClassFlow backend
                    Windows任务计划程序只托管这一项进程；发生故障时重新拉起
                    CLASSFLOW_TASK_WORKER_COUNT 设置同时执行课程数，最多10门
                    空闲时不预创建 Worker；每节课的 aria2 Range 下载可独立并发
+                   Windows本地CapsWriter回环提交不使用历史跨机音频上传限流
+                   实际GPU转录吞吐由CapsWriter Gateway自身的工作队列决定
   --course-worker  指定课程独立子进程，参数是UTF-8课程键的十六进制编码
                    避免Windows进程参数中的中文课程名经PowerShell/代理时损坏
                    每门课程处理后退出；并行课程数量由Daemon内部控制
@@ -45,6 +47,8 @@ const HELP: &str = r#"ClassFlow backend
   --help, -h      显示帮助
 
 数据与部署：
+  内部历史阶段 uploading_audio 为兼容旧SQLite断点保留，用户界面显示为ASR转录，
+  无需再将本机回环HTTP音频交付称为跨校园网的“上传任务”。
   先读取当前工作目录 config/backend.env 与 config/windows-overrides.env，
   再应用进程环境变量的显式覆盖值。无须常驻 PowerShell 包装进程。
   环境变量 CLASSFLOW_DB_URL、CLASSFLOW_SMARTCLASS_SESSION_FILE、
