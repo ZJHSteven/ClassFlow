@@ -1,10 +1,12 @@
 /*!
-远端 CapsWriter Headless HTTP API provider。
+CapsWriter Headless HTTP API provider（兼容旧名 remote_capswriter）。
 
-面向 N1 -> Windows RTX4060 的跨机 ASR：ClassFlow 只持有本地压缩音频
-checkpoint，流式上传到 Windows Headless API，并轮询异步 job 获取最终结果。
-Windows 侧继续使用 CapsWriter `source=file`，因此天然服从既有 `mic > file`
-抢占调度；N1 不加载 Qwen 模型，也不生成长期 PCM/WAV。
+历史上此模块用于 N1 → Windows 的跨机音频提交。
+现在 ClassFlow 与 CapsWriter Gateway 都运行在 Windows，默认走 127.0.0.1 回环：
+ClassFlow 从临时 M4A 读取字节交给 Gateway，获得异步 Job ID 再轮询结果。
+虽然底层仍是 HTTP 请求体，用户看到的业务阶段应叫「ASR 转录」，
+不能再把跨校园网上传描述成一项独立的慢任务。
+Gateway 使用 `source=file`，实际模型容量与 GPU 队列由 CapsWriter 控制。
 */
 
 use std::{
@@ -219,7 +221,7 @@ impl RemoteCapsWriterAsrProvider {
                 }
                 Err(error) => {
                     return Err(AppError::RetryableExternal(format!(
-                        "上传音频到远端 CapsWriter 失败: first_error={}, retry_error={error}",
+                        "提交音频到 CapsWriter ASR 接口失败: first_error={}, retry_error={error}",
                         last_transport_error.unwrap_or_else(|| "unknown".to_string())
                     )));
                 }

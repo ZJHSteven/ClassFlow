@@ -342,13 +342,16 @@ async fn process_task(state: AppState, task_id: &str) -> AppResult<()> {
         return Err(error);
     }
 
+    // 内部状态 uploading_audio 为兼容历史任务断点继续保留；
+    // Windows 本机回环提交 CapsWriter 音频不再向用户宣称远程上传OSS。
+    let asr_message = if is_remote_capswriter_provider(&state) {
+        "开始本机 ASR 转录：准备交给 CapsWriter Gateway"
+    } else {
+        "准备提交 ASR 转录任务"
+    };
     state
         .repo
-        .update_task_stage(
-            task_id,
-            TaskStage::UploadingAudio,
-            "开始上传音频到百炼临时 OSS",
-        )
+        .update_task_stage(task_id, TaskStage::UploadingAudio, asr_message)
         .await?;
     state.notify_task_list_changed();
     let transcript = if is_direct_file_provider(&state) {
@@ -604,9 +607,9 @@ async fn transcribe_with_remote_capswriter(
             task_id,
             TaskStage::WaitingRemoteAsr,
             if task.remote_capswriter_job_id.is_some() {
-                "检测到远端 ASR job 检查点，准备继续轮询"
+                "检测到 CapsWriter ASR 断点，继续查询转录进度"
             } else {
-                "音频检查点已就绪，等待远端 ASR 节点"
+                "音频检查点已就绪，准备交给本机 ASR"
             },
         )
         .await?;
@@ -654,7 +657,7 @@ async fn handle_remote_asr_progress(
                 .update_task_stage(
                     task_id,
                     TaskStage::UploadingAudio,
-                    "正在把 M4A 检查点流式上传到远端 ASR",
+                    "正在向本机 CapsWriter 提交 ASR 任务",
                 )
                 .await?;
         }
@@ -694,7 +697,7 @@ async fn handle_remote_asr_progress(
                 .update_task_stage(
                     task_id,
                     TaskStage::RemoteAsrQueued,
-                    &format!("远端 ASR 已提交，job={job_id}"),
+                    &format!("CapsWriter ASR 任务已接受，job={job_id}"),
                 )
                 .await?;
         }
@@ -704,7 +707,7 @@ async fn handle_remote_asr_progress(
                 .update_task_stage(
                     task_id,
                     TaskStage::RemoteAsrQueued,
-                    &format!("远端 ASR 正在排队，job={job_id}"),
+                    &format!("CapsWriter ASR 等待转录，job={job_id}"),
                 )
                 .await?;
         }
@@ -714,7 +717,7 @@ async fn handle_remote_asr_progress(
                 .update_task_stage(
                     task_id,
                     TaskStage::Transcribing,
-                    &format!("远端 ASR 正在转写，job={job_id}"),
+                    &format!("CapsWriter ASR 正在转录，job={job_id}"),
                 )
                 .await?;
         }
