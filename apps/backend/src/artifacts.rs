@@ -688,6 +688,35 @@ mod tests {
     use super::*;
     use crate::config::ArtifactStoreMode;
 
+    #[tokio::test]
+    async fn local_artifacts_should_reject_path_escape_and_preserve_previous_complete_file() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let store = LocalArtifactStore::new(temp.path().join("artifacts"));
+        for invalid in [
+            "../credentials.env",
+            "/absolute/secret.json",
+            "course/../../credentials.env",
+            "C:/Windows/secrets.json",
+            "course\\../../secrets.json",
+            "",
+        ] {
+            assert!(
+                store.put_bytes(invalid, "text/plain", b"leak".to_vec()).await.is_err(),
+                "非法路径应被拒绝: {invalid}"
+            );
+            assert!(store.get_bytes(invalid).await.is_err());
+            assert!(store.delete(invalid).await.is_err());
+        }
+        let key = "2026-2027-1/实验诊断学/course.md";
+        store.put_bytes(key, "text/markdown", b"first".to_vec()).await.expect("首次写入");
+        store.put_bytes(key, "text/markdown", b"second".to_vec()).await.expect("必须允许原子替换");
+        let object = store.get_bytes(key).await.expect("读取更新后的完整内容");
+        assert_eq!(object.bytes, b"second");
+        let parent = temp.path().join("artifacts/2026-2027-1/实验诊断学");
+        let leftovers = std::fs::read_dir(parent).expect("目录").count();
+        assert_eq!(leftovers, 1, "不应残留任何暂存文件");
+    }
+
     fn test_config(base_url: &str) -> AppConfig {
         AppConfig {
             bind_addr: "127.0.0.1:0".parse().expect("测试地址应合法"),
