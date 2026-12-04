@@ -1274,7 +1274,10 @@ impl Repository {
         }
 
         sqlx::query(
-            "UPDATE tasks SET status = ?, stage = ?, last_error = NULL, completed_at = NULL, updated_at = ?, progress_percent = NULL, transferred_bytes = NULL, total_bytes = NULL, rate_bytes_per_sec = NULL, eta_seconds = NULL WHERE id = ?",
+            "UPDATE tasks SET status = ?, stage = ?, last_error = NULL, attempt_count = 0,
+                completed_at = NULL, updated_at = ?, progress_percent = NULL,
+                transferred_bytes = NULL, total_bytes = NULL, rate_bytes_per_sec = NULL,
+                eta_seconds = NULL WHERE id = ?",
         )
         .bind(TaskStatus::Pending.as_str())
         .bind(TaskStage::Queued.as_str())
