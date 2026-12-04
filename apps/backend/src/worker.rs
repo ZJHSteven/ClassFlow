@@ -104,8 +104,13 @@ mod persistent_queue_tests {
     #[tokio::test]
     async fn api_queue_does_not_reject_durable_tasks_without_worker() {
         let queue = persist_only_queue();
-        queue.enqueue("task-will-run-later".into()).expect("任务已持久化，单轮Worker稍后读取");
-        queue.wait_for_idle(std::time::Duration::from_millis(20)).await.expect("API没有隐藏在途工作");
+        queue
+            .enqueue("task-will-run-later".into())
+            .expect("任务已持久化，单轮Worker稍后读取");
+        queue
+            .wait_for_idle(std::time::Duration::from_millis(20))
+            .await
+            .expect("API没有隐藏在途工作");
     }
 
     #[tokio::test]
@@ -119,15 +124,25 @@ mod persistent_queue_tests {
         queue.enqueue("first".into()).expect("正常入队");
         assert_eq!(rx.recv().await.as_deref(), Some("first"));
         assert!(
-            queue.wait_for_idle(std::time::Duration::from_millis(20)).await.is_err(),
+            queue
+                .wait_for_idle(std::time::Duration::from_millis(20))
+                .await
+                .is_err(),
             "Worker已取走任务但尚未执行结束，不可提前退出"
         );
-        queue.queued_or_running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        queue.wait_for_idle(std::time::Duration::from_millis(20)).await.expect("任务完成后能退出");
+        queue
+            .queued_or_running
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        queue
+            .wait_for_idle(std::time::Duration::from_millis(20))
+            .await
+            .expect("任务完成后能退出");
         drop(rx);
         assert!(queue.enqueue("closed".into()).is_err());
         assert_eq!(
-            queue.queued_or_running.load(std::sync::atomic::Ordering::SeqCst),
+            queue
+                .queued_or_running
+                .load(std::sync::atomic::Ordering::SeqCst),
             0,
             "发送失败后必须回退在途计数"
         );

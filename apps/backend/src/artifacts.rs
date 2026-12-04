@@ -13,7 +13,11 @@
 2. 测试可以稳定落在本地临时目录，不依赖真实云存储。
 */
 
-use std::{path::{Component, Path, PathBuf}, sync::Arc, time::Duration};
+use std::{
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use aws_credential_types::Credentials;
@@ -145,8 +149,13 @@ impl LocalArtifactStore {
             return Err(AppError::BadRequest("非法的本地产物路径".into()));
         }
         let path = Path::new(key);
-        if !path.components().all(|segment| matches!(segment, Component::Normal(_))) {
-            return Err(AppError::BadRequest("产物路径必须是无父目录跳转的相对路径".into()));
+        if !path
+            .components()
+            .all(|segment| matches!(segment, Component::Normal(_)))
+        {
+            return Err(AppError::BadRequest(
+                "产物路径必须是无父目录跳转的相对路径".into(),
+            ));
         }
         Ok(self.root.join(path))
     }
@@ -172,10 +181,7 @@ impl ArtifactStore for LocalArtifactStore {
         }
         // 同一目录临时文件 + 原子替换：断电/进程中断不能留下半截的 course.md。
         // UUID 避免多个课程 Worker 写相同目录时踩到共同临时文件名。
-        let scratch = full_path.with_file_name(format!(
-            ".classflow-{}.tmp",
-            uuid::Uuid::new_v4()
-        ));
+        let scratch = full_path.with_file_name(format!(".classflow-{}.tmp", uuid::Uuid::new_v4()));
         let result: AppResult<()> = async {
             let mut file = fs::OpenOptions::new()
                 .write(true)
@@ -187,7 +193,8 @@ impl ArtifactStore for LocalArtifactStore {
             drop(file);
             fs::rename(&scratch, &full_path).await?;
             Ok(())
-        }.await;
+        }
+        .await;
         if result.is_err() {
             let _ = fs::remove_file(&scratch).await;
         }
@@ -701,15 +708,24 @@ mod tests {
             "",
         ] {
             assert!(
-                store.put_bytes(invalid, "text/plain", b"leak".to_vec()).await.is_err(),
+                store
+                    .put_bytes(invalid, "text/plain", b"leak".to_vec())
+                    .await
+                    .is_err(),
                 "非法路径应被拒绝: {invalid}"
             );
             assert!(store.get_bytes(invalid).await.is_err());
             assert!(store.delete(invalid).await.is_err());
         }
         let key = "2026-2027-1/实验诊断学/course.md";
-        store.put_bytes(key, "text/markdown", b"first".to_vec()).await.expect("首次写入");
-        store.put_bytes(key, "text/markdown", b"second".to_vec()).await.expect("必须允许原子替换");
+        store
+            .put_bytes(key, "text/markdown", b"first".to_vec())
+            .await
+            .expect("首次写入");
+        store
+            .put_bytes(key, "text/markdown", b"second".to_vec())
+            .await
+            .expect("必须允许原子替换");
         let object = store.get_bytes(key).await.expect("读取更新后的完整内容");
         assert_eq!(object.bytes, b"second");
         let parent = temp.path().join("artifacts/2026-2027-1/实验诊断学");
