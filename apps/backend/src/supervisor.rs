@@ -1,0 +1,160 @@
+/*!
+ClassFlow 轻量常驻调度器：Windows Task Scheduler 只负责托管一个 Daemon。
+
+本模块只保留 Tokio 定时器、少量课程键字符串及子进程句柄：
+1. 每十分钟唤醒一次扫描子进程并补上需要执行的课程；
+2. 每门课一个独立 OS Worker 进程，课程内的多片段按顺序处理；
+3. 最多同时处理 CLASSFLOW_TASK_WORKER_COUNT 门不同课程；
+4. 登录检查、Notes/摘要/通知由短寿命子进程承担；
+5. 所有子进程结束时释放全部占用内存，常驻主程序不会常年保留重型对象。
+
+所有子进程从与 Daemon 相同的生产目录启动、从同一个 SQLite 恢复工作。
+即使系统崩溃，课程级 OS 文件锁可以阻止两个进程对同一门课同时写入。
+*/
+
+use std::{collections::HashSet, process::ExitStatus, sync::Arc, time::Duration};
+
+use tokio::{process::Command, task::JoinSet, time::MissedTickBehavior};
+use tracing::{info, warn};
+
+use crate::{config::AppConfig, repository::Repository};
+
+/// 进程结束事件统一发给轻量协调器：不在协程中保留完整音频/JSON/ASR 对象。
+enum ChildFinished {
+    Scan(Result<ExitStatus, std::io::Error>),
+    Auth(Result<ExitStatus, std::io::Error>),
+    Housekeeping(Result<ExitStatus, std::io::Error>),
+    Course(String, Result<ExitStatus, std::io::Error>),
+}
+
+/// 直接运行当前已部署的同一 Rust 可执行文件。
+/// 不在参数中传任何密钥，子进程通过工作目录受 ACL 保护的配置文件取凭据。
+async fn run_child(args: Vec<String>) -> Result<ExitStatus, std::io::Error> {
+    let exe = std::env::current_exe()?;
+    Command::new(exe).args(args).status().await
+}
+
+async fn start_available_courses(
+    repo: &Repository,
+    running: &mut HashSet<String>,
+    children: &mut JoinSet<ChildFinished>,
+    max_concurrent: usize,
+) {
+    if running.len() >= max_concurrent {
+        return;
+    }
+    let keys = match repo.list_runnable_course_keys().await {
+        Ok(keys) => keys,
+        Err(error) => {
+            warn!("Daemon 查询待处理课程失败: {error}");
+            return;
+        }
+    };
+    for key in keys {
+        if running.len() >= max_concurrent {
+            break;
+        }
+        if !running.insert(key.clone()) {
+            continue;
+        }
+        let child_key = key.clone();
+        children.spawn(async move {
+            ChildFinished::Course(
+                child_key.clone(),
+                run_child(vec!["--course-worker".into(), child_key]).await,
+            )
+        });
+        info!("启动独立课程 Worker: course_key={key}");
+    }
+}
+
+pub fn spawn_supervisor(repo: Repository, config: Arc<AppConfig>) {
+    tokio::spawn(async move {
+        let max_concurrent = config.task_worker_count.clamp(1, 8);
+        // 任务计划程序只拉起 Daemon；所有下述时间间隔完全属于本进程内部。
+        let mut poll = tokio::time::interval(Duration::from_secs(600));
+        poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut auth = tokio::time::interval(Duration::from_secs(3600));
+        auth.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut children = JoinSet::<ChildFinished>::new();
+        let mut running_courses = HashSet::<String>::new();
+        let mut scanning = false;
+        let mut housekeeping = false;
+        let mut auth_running = false;
+
+        info!("ClassFlow 内部调度器已启动：课程扫描10分钟，认证检查60分钟，课程并行上限={max_concurrent}");
+        loop {
+            tokio::select! {
+                _ = poll.tick() => {
+                    if config.smartclass_collector_enabled && !scanning {
+                        scanning = true;
+                        children.spawn(async {
+                            ChildFinished::Scan(run_child(vec!["--scan-once".into()]).await)
+                        });
+                    }
+                    if !housekeeping {
+                        housekeeping = true;
+                        children.spawn(async {
+                            ChildFinished::Housekeeping(
+                                run_child(vec!["--housekeeping-once".into()]).await,
+                            )
+                        });
+                    }
+                    start_available_courses(
+                        &repo, &mut running_courses, &mut children, max_concurrent,
+                    ).await;
+                }
+                _ = auth.tick() => {
+                    if !auth_running && config.smartclass_collector_enabled {
+                        auth_running = true;
+                        children.spawn(async {
+                            ChildFinished::Auth(run_child(vec!["--auth-check".into()]).await)
+                        });
+                    }
+                }
+                result = children.join_next(), if !children.is_empty() => {
+                    match result {
+                        Some(Ok(ChildFinished::Scan(exit))) => {
+                            scanning = false;
+                            log_child_exit("录播扫描", &exit);
+                            // 扫描刚刚写入 pending 时立即调度，不必等待下一次十分钟 tick。
+                            start_available_courses(
+                                &repo, &mut running_courses, &mut children, max_concurrent,
+                            ).await;
+                        }
+                        Some(Ok(ChildFinished::Housekeeping(exit))) => {
+                            housekeeping = false;
+                            log_child_exit("Notes/通知周期", &exit);
+                        }
+                        Some(Ok(ChildFinished::Auth(exit))) => {
+                            auth_running = false;
+                            log_child_exit("SmartClass登录检查", &exit);
+                        }
+                        Some(Ok(ChildFinished::Course(key, exit))) => {
+                            running_courses.remove(&key);
+                            log_child_exit(&format!("课程 {key}"), &exit);
+                            // 课程处理结束立即补足其它待处理课程，避免因并发上限排队10分钟。
+                            start_available_courses(
+                                &repo, &mut running_courses, &mut children, max_concurrent,
+                            ).await;
+                        }
+                        Some(Err(error)) => {
+                            // 正常 subprocess I/O 错误不会触发 Tokio join panic；
+                            // 如果发生协程异常，保留 Daemon 并在下一轮重新检查数据库。
+                            warn!("Daemon 监督任务异常: {error}");
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn log_child_exit(label: &str, status: &Result<ExitStatus, std::io::Error>) {
+    match status {
+        Ok(exit) if exit.success() => info!("{label} 子进程完成，内存已释放"),
+        Ok(exit) => warn!("{label} 子进程异常退出: {exit}；由 SQLite 检查点在下轮恢复"),
+        Err(error) => warn!("{label} 子进程启动失败: {error}；Daem on 保持运行并下轮重试"),
+    }
+}
