@@ -44,8 +44,14 @@ fn is_loopback_gateway(base_url: &str) -> bool {
     };
     matches!(url.scheme(), "http" | "https")
         && url.host_str().is_some_and(|host| {
+            // URL标准写法的IPv6字面量带一对方括号，例如 [::1]；
+            // 只在Url::parse成功后剥掉这对括号，再交给IpAddr::parse。
+            let address = host
+                .strip_prefix('[')
+                .and_then(|inner| inner.strip_suffix(']'))
+                .unwrap_or(host);
             host.eq_ignore_ascii_case("localhost")
-                || host
+                || address
                     .parse::<std::net::IpAddr>()
                     .is_ok_and(|ip| ip.is_loopback())
         })
