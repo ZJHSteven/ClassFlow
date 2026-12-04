@@ -1,3 +1,14 @@
+# 2026-12-04 22:50+｜本机CapsWriter、课堂合并、Forced Align、RecordHub核验
+
+- Windows唯一生产 ClassFlow-Daemon 目前支持最多10个 `course_key` 并行，空闲不拉起课程Worker；每个 `course_key` 对应当日同学期/同科/同老师的一次课程聚合，三节45分钟录像当三个segment处理，但Notes/摘要只生成一次。组内segment仍串行ASR。如同一天同科同师有两次独立课堂，当前按日聚合存在误合并风险，之后可用课表session-id处理。
+- 原 `CLASSFLOW_UPLOAD_CONCURRENCY=4` 是每个OS课程Worker进程内部 provider 的信号量，并非十门课程共享的全局四并发阀。每进程当前只有一个segment worker；本轮改为127.0.0.1/localhost/[::1]本机CapsWriter直接跳过旧跨校园网提交限流，只有非回环旧接口仍限流。CapsWriter Gateway自身HTTP队列只有一个真实转录Worker，提交10条不代表同时跑10份GPU推理。
+- 旧 `uploading_audio` SQLite/API状态名保留兼容失败重试；用户前端统一显示 ASR转录/排队，隐藏旧上传进度条；Windows主流程日志不再误称把M4A上传百炼OSS/远端ASR。CLI --help同步解释回环无限流与业务术语。前端45测试、build、lint均通过。Rust新增回环识别测试修复IPv6 URL方括号问题，100库单测+2 CLI+11 API集成测试通过。
+- 生产数据库最新成功ASR样本经只读审计：`tokens=[]`、`timestamps=[]`、`duration_seconds=null`；Gateway虽支持 `?timestamps=forced`，但ClassFlow `POST /v1/transcriptions` 当前未开启，**不能称已跑Forced Alignment**。RecordHub项目CLI已经支持 `import-aligned`、`recording update --place/--purpose/--note`；ClassFlow目前无实际导入调用、无入库成功状态/outbox，不能称音频/带时间轴ASR已归档。
+- 临时文件处理依旧正确：完成M4A提取后删MP4；等ASR成功、segment JSON/Markdown与merged/course.md落盘并标记成功时，清理work_dir删除M4A。失败时保留有用的M4A检查点；生产 `tmp/jobs` 实测0个文件。目前重复持久内容仍存在：segment.md、segment.json、manifest.json、merged/course.md及SQLite `transcript_text/transcript_json`、notes/summary，用户要求的“每课堂只存三份Markdown+RecordHub原声”的设计尚未实施。
+- RecorderHub安全对接下一阶段必须在原音频删除之前产生可重试归档任务，以准确的课程时间、课表地点、用途、备注、标签入库，必要时单独用Forced Aligner补时间轴；成功回执和校验后再移除多份分段及SQLite冗余文本。旧完成课程的M4A已清掉，只能在源MP4仍可下载时补音轨；404不存在的源不能伪造。
+
+---
+
 # 2026-12-04 22:20 后｜ClassFlow 当前状态（以下历史记录仅供追溯）
 
 ## 最新结论
