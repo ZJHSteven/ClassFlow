@@ -130,6 +130,24 @@ async function idForEndpoint(endpoint: string): Promise<string> {
 }
 
 async function readStore(env: PushEnv): Promise<SubscriptionStore> {
+  if (env.PUSH_DB) {
+    // D1 每行保存一个 endpoint，避免两个手机同时登记时整份 JSON 被最后写入者覆盖。
+    const result = await env.PUSH_DB.prepare(
+      'SELECT id, endpoint, p256dh, auth, expiration_time, user_agent, created_at, updated_at FROM push_subscriptions',
+    ).bind().all<PushRow>()
+    return {
+      version: 1,
+      subscriptions: result.results.map(row => ({
+        id: row.id,
+        endpoint: row.endpoint,
+        keys: { p256dh: row.p256dh, auth: row.auth },
+        expirationTime: row.expiration_time,
+        userAgent: row.user_agent,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      })),
+    }
+  }
   const object = await requireStore(env).get(SUBSCRIPTIONS_KEY)
   if (!object) return { version: 1, subscriptions: [] }
 
@@ -165,6 +183,22 @@ export async function upsertPushSubscription(
   userAgent?: string | null,
 ) {
   assertSubscription(input)
+  if (env.PUSH_DB) {
+    const now = new Date().toISOString()
+    const id = await idForEndpoint(input.endpoint)
+    // 冲突时不更改 created_at 和 id，避免重新授权时产生重复订阅。
+    await env.PUSH_DB.prepare(
+      'INSERT INTO push_subscriptions (id, endpoint, p256dh, auth, expiration_time, user_agent, created_at, updated_at) '
+      + 'VALUES (?, ?, ?, ?, ?, ?, ?, ?) '
+      + 'ON CONFLICT(endpoint) DO UPDATE SET '
+      + 'p256dh=excluded.p256dh, auth=excluded.auth, expiration_time=excluded.expiration_time, '
+      + 'user_agent=COALESCE(excluded.user_agent, push_subscriptions.user_agent), updated_at=excluded.updated_at',
+    ).bind(id, input.endpoint, input.keys.p256dh, input.keys.auth,
+      input.expirationTime ?? null, userAgent?.slice(0, 512) ?? null, now, now).run()
+    const count = await env.PUSH_DB.prepare('SELECT count(*) AS count FROM push_subscriptions')
+      .bind().first<{ count: number }>()
+    return { id, subscriptionCount: count?.count ?? 0 }
+  }
   const store = await readStore(env)
   const now = new Date().toISOString()
   const existing = store.subscriptions.find((item) => item.endpoint === input.endpoint)
@@ -186,6 +220,13 @@ export async function upsertPushSubscription(
 }
 
 export async function deletePushSubscription(env: PushEnv, endpoint: string) {
+  if (env.PUSH_DB) {
+    const result = await env.PUSH_DB.prepare('DELETE FROM push_subscriptions WHERE endpoint=?')
+      .bind(endpoint).run()
+    const count = await env.PUSH_DB.prepare('SELECT count(*) AS count FROM push_subscriptions')
+      .bind().first<{ count: number }>()
+    return { deleted: (result.meta?.changes ?? 0) > 0, subscriptionCount: count?.count ?? 0 }
+  }
   const store = await readStore(env)
   const next = store.subscriptions.filter((item) => item.endpoint !== endpoint)
   const deleted = next.length !== store.subscriptions.length
@@ -370,10 +411,18 @@ export async function dispatchStageEvent(env: PushEnv, event: StageEventWebhookP
   }
 
   if (deadEndpoints.size > 0) {
-    store.subscriptions = store.subscriptions.filter(
-      (item) => !deadEndpoints.has(item.endpoint),
-    )
-    await writeStore(env, store)
+    if (env.PUSH_DB) {
+      for (const endpoint of deadEndpoints) {
+        // 删除单行而不重新写入订阅全集，不会覆盖并发注册的新设备。
+        await env.PUSH_DB.prepare('DELETE FROM push_subscriptions WHERE endpoint=?')
+          .bind(endpoint).run()
+      }
+    } else {
+      store.subscriptions = store.subscriptions.filter(
+        (item) => !deadEndpoints.has(item.endpoint),
+      )
+      await writeStore(env, store)
+    }
   }
 
   // 只要还有活订阅但某台设备发送失败，就向 backend 返回失败，让现有 outbox 退避重试。
