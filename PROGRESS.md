@@ -1,5 +1,8 @@
 # 2026-12-04：校外访问与 Windows 预迁移
 
+- 【16:12 最终状态】Windows 正式端口改为 `127.0.0.1:18788`，避免占用现有 `pockettty-api.zjhstudio.com` 映射的 Windows 8787。已预置 `D:\AppData\ClassFlow\production` 的私有凭据、Session、课表和 Windows overrides，但**故意没有放正式数据库或 backend.exe，也没有启动生产实例**。
+- 经 `adminreq` 按正规审批流程申请 NSSM 的 `ClassFlowBackend` 手动服务安装，被明确 DENY（未验证签名可执行文件及尚未通过审查的服务脚本），服务未创建；禁止绕过。Windows Release 单任务离线编译因此取消，未完成 release binary；再次实查没有 cargo/backend 进程，Mihomo 实时 `TMU=DIRECT`，校园 N100 服务仍 active，Cloudflare 正式 DNS 未动。
+
 - 北京公网 ECS 对真实 Smart Class 2025-11 至 2026-12 普通录像不经校园网可 HEAD 200 / Range 206；2025-03 至 10 的抽样录像连封面也在校园网与公网同时 404，无法反推实际开放外网的日期。2025-11-12 至 28 抽样 13 天校内外一致 200。
 - Windows Mihomo 通过 DevSpace Secrets Controller API 将运行态 TMU 从 tmu 切为 DIRECT，持久化选择同步更新；Windows 8MiB 测试约 5.07 秒。
 - N100 现有 SmartClass Session 经 SSH 加密复制到 Windows 用户私有目录，隔离 Windows Rust backend 的真实 GetMyVideoList 探针 authenticated=true。旧 12/02 SQLite (365 tasks) 校验完整，tasks/courses API 可读；N100 12/04 生产已达375 tasks，旧库只能作为预演，不得用于最终生产。
