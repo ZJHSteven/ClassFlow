@@ -3121,6 +3121,11 @@ mod tests {
             .expect("写入成功");
         let task_id = &response.task_ids[0];
 
+        // 旧校园网多次502/524造成 attempt_count 达到上限后，迁回Windows人工重试
+        // 必须开启一个新的尝试周期，否则本地CapsWriter请求会被旧计数立即拦截。
+        repo.mark_task_running(task_id, TaskStage::UploadingAudio)
+            .await
+            .expect("应能模拟旧线路已尝试一次");
         repo.mark_task_failed(task_id, TaskStage::Transcribing, "模拟失败")
             .await
             .expect("应能标记失败");
@@ -3130,6 +3135,7 @@ mod tests {
         assert_eq!(task.status, TaskStatus::Pending);
         assert_eq!(task.stage, TaskStage::Queued);
         assert!(task.last_error.is_none());
+        assert_eq!(task.attempt_count, 0, "人工重试必须清零旧历史尝试次数");
     }
 
     #[tokio::test]
