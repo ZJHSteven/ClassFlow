@@ -82,10 +82,13 @@ fn parse_config_env(contents: &str, values: &mut BTreeMap<String, String>) -> Re
 fn bootstrap_private_config() -> Result<(), AppError> {
     let working_dir = std::env::current_dir()?;
     #[cfg(windows)]
-    if working_dir
-        .to_string_lossy()
-        .trim_end_matches(['\\', '/'])
-        .eq_ignore_ascii_case(r"D:\AppData\ClassFlow\production")
+    if {
+        // Windows 的长路径可能自动加上 \\?\ 前缀，不能通过字面字符串
+        // 比较判定“是否运行在生产目录”，否则可能绕过防双主哨兵。
+        let actual = std::fs::canonicalize(&working_dir)?;
+        let production = std::fs::canonicalize(r"D:\AppData\ClassFlow\production")?;
+        actual.to_string_lossy().eq_ignore_ascii_case(&production.to_string_lossy())
+    }
         && !working_dir.join("cutover-approved.flag").exists()
     {
         return Err(AppError::Config(
