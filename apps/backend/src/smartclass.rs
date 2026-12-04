@@ -63,11 +63,15 @@ pub fn spawn_smartclass_collector(state: AppState) {
 /// 调度器专用的一次性扫描，不会在进程中保留永久轮询任务。
 pub async fn scan_smartclass_once(state: AppState) -> AppResult<()> {
     let client = Client::builder()
-        .timeout(StdDuration::from_secs_f64(state.config.smartclass_request_timeout_secs.max(1.0)))
+        .timeout(StdDuration::from_secs_f64(
+            state.config.smartclass_request_timeout_secs.max(1.0),
+        ))
         .build()
         .map_err(AppError::from)?;
     let days = state.config.smartclass_incremental_lookback_days.max(1);
-    SmartClassCollector { state, client }.scan_recent_days(days).await
+    SmartClassCollector { state, client }
+        .scan_recent_days(days)
+        .await
 }
 
 impl SmartClassCollector {

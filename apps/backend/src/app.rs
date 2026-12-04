@@ -32,10 +32,10 @@ use crate::{
     repository::Repository,
     routes::build_router,
     schedule::CourseSchedule,
-    smartclass::{spawn_smartclass_collector, scan_smartclass_once},
+    smartclass::{scan_smartclass_once, spawn_smartclass_collector},
     smartclass_session::SmartClassSessionManager,
     summary_email::spawn_summary_email_worker,
-    worker::{TaskQueue, cleanup_stale_temp_dirs, spawn_workers, persist_only_queue},
+    worker::{TaskQueue, cleanup_stale_temp_dirs, persist_only_queue, spawn_workers},
 };
 
 #[derive(Clone)]
@@ -92,43 +92,44 @@ async fn run_server_role(config: AppConfig, api_only: bool) -> AppResult<()> {
     let router = build_app(state.clone());
 
     if !api_only {
-    state
-        .repo
-        .prune_task_events(
-            state.config.task_event_retention_days,
-            state.config.task_event_retention_rows_per_task,
-        )
-        .await?;
+        state
+            .repo
+            .prune_task_events(
+                state.config.task_event_retention_days,
+                state.config.task_event_retention_rows_per_task,
+            )
+            .await?;
 
-    let temp_jobs_root = state.config.temp_root.join("jobs");
-    // 启动清理必须发生在 recoverable task 重新入队之前，否则 cleaner 可能与刚启动的
-    // worker 同时操作同一 work_dir。清理器会查询 SQLite，只删除真正无引用/可重建的
-    // 陈旧缓存，并保留仍被任务引用的 M4A checkpoint。
-    let removed =
-        cleanup_stale_temp_dirs(&temp_jobs_root, state.config.cleanup_hours, &state.repo).await?;
-    if removed > 0 {
-        info!("启动时已清理过期临时目录数量: {}", removed);
-    }
-
-    // 上一次进程被停止时，SQLite 里可能仍有 status=running 和最后一帧下载速度。
-    // 先把这些“瞬时运行态”归一化成 queued，再统一重新入队，避免 UI 显示僵尸速度。
-    let normalized_running = state.repo.normalize_interrupted_running_tasks().await?;
-    if normalized_running > 0 {
-        info!("启动恢复时已归一化中断任务数量: {}", normalized_running);
-    }
-
-    let recoverable_task_ids = state.repo.list_recoverable_task_ids().await?;
-    for task_id in recoverable_task_ids {
-        if let Err(error) = state.queue.enqueue(task_id.clone()) {
-            warn!("恢复任务重新入队失败: task_id={}, error={}", task_id, error);
+        let temp_jobs_root = state.config.temp_root.join("jobs");
+        // 启动清理必须发生在 recoverable task 重新入队之前，否则 cleaner 可能与刚启动的
+        // worker 同时操作同一 work_dir。清理器会查询 SQLite，只删除真正无引用/可重建的
+        // 陈旧缓存，并保留仍被任务引用的 M4A checkpoint。
+        let removed =
+            cleanup_stale_temp_dirs(&temp_jobs_root, state.config.cleanup_hours, &state.repo)
+                .await?;
+        if removed > 0 {
+            info!("启动时已清理过期临时目录数量: {}", removed);
         }
-    }
 
-    spawn_smartclass_collector(state.clone());
-    spawn_class_monitor(state.clone());
-    spawn_notes_worker(state.clone());
-    spawn_summary_email_worker(state.clone());
-    spawn_notification_worker(state.clone());
+        // 上一次进程被停止时，SQLite 里可能仍有 status=running 和最后一帧下载速度。
+        // 先把这些“瞬时运行态”归一化成 queued，再统一重新入队，避免 UI 显示僵尸速度。
+        let normalized_running = state.repo.normalize_interrupted_running_tasks().await?;
+        if normalized_running > 0 {
+            info!("启动恢复时已归一化中断任务数量: {}", normalized_running);
+        }
+
+        let recoverable_task_ids = state.repo.list_recoverable_task_ids().await?;
+        for task_id in recoverable_task_ids {
+            if let Err(error) = state.queue.enqueue(task_id.clone()) {
+                warn!("恢复任务重新入队失败: task_id={}, error={}", task_id, error);
+            }
+        }
+
+        spawn_smartclass_collector(state.clone());
+        spawn_class_monitor(state.clone());
+        spawn_notes_worker(state.clone());
+        spawn_summary_email_worker(state.clone());
+        spawn_notification_worker(state.clone());
     } else {
         info!("ClassFlow API 常驻控制层：后台扫描、下载/ASR、Notes、邮件及 Push 均由独立进程承担");
     }
@@ -152,7 +153,8 @@ pub async fn run_worker_once(config: AppConfig) -> AppResult<()> {
         &state.config.temp_root.join("jobs"),
         state.config.cleanup_hours,
         &state.repo,
-    ).await?;
+    )
+    .await?;
     state.repo.normalize_interrupted_running_tasks().await?;
     for task_id in state.repo.list_recoverable_task_ids().await? {
         state.queue.enqueue(task_id)?;
@@ -164,7 +166,10 @@ pub async fn run_worker_once(config: AppConfig) -> AppResult<()> {
     }
     // 任务可能耗时几十分钟，不因下一次计划任务触发就强制杀死本轮下载。
     // Windows IgnoreNew + 文件锁双重保证不会同时运行两个工作进程。
-    state.queue.wait_for_idle(std::time::Duration::from_secs(4 * 60 * 60)).await?;
+    state
+        .queue
+        .wait_for_idle(std::time::Duration::from_secs(4 * 60 * 60))
+        .await?;
     if state.config.notes_enabled {
         crate::notes::run_notes_cycle(state.clone()).await?;
     }

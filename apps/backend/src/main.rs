@@ -68,7 +68,11 @@ async fn main() -> Result<(), backend::AppError> {
                 "smartclass_authenticated={} session_present={}",
                 status.authenticated, status.session_present
             );
-            if status.authenticated { Ok(()) } else { Err(backend::AppError::Unauthorized) }
+            if status.authenticated {
+                Ok(())
+            } else {
+                Err(backend::AppError::Unauthorized)
+            }
         }
         _ => run_server(config).await,
     }
