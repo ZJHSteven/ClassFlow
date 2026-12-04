@@ -1,3 +1,21 @@
+# 2026-12-04 晚｜Windows 轻量 ClassFlow 重构与迁移状态
+
+## 已验证
+
+- Rust 分离三种运行入口：--api（只响应HTTP，不留下载/Notes等重工作循环）、--worker-once（完成周期队列后退出）、--auth-check（真实SmartClass课程API检查Cookie），保留旧--combined。Windows隔离测试 Rust API 工作集18.08MiB、私有4.06MiB；Worker空队列退出；更新会话后认证成功。文件锁防双Worker、可恢复持久队列、队列在途计数已有测试。
+- 成功状态一致性修正：转录数据先暂存为 running/merging_course，写完课程manifest和合并稿并清理缓存后才最终设置succeeded并发事件。历史完整Rust业务测试最近96 unit+11 API均通过；后续新增Rust直接文件配置与本地日志仍需Release复测。
+- 已从N1经过验证的R2中转目录迁移986个历史课程产物到 D:\AppData\ClassFlow\production\data\artifacts，共160474184字节。Windows逐个SHA256与N1源986/986一致、无遗漏。N100当前SQLite引用986个唯一路径。Windows独立API以本地Artifact读取旧库course.md，返回HTTP200、62642字节，SHA一致。LocalArtifactStore加入路径逃逸拒绝、符号链接边界和原子写。
+- Web Push文案改为课程+日期+阶段+结果+短错误；D1 classflow-push已建订阅表并导入旧R2 1个订阅（1/1唯一）。Cloudflare Worker版本1fc788f5-267d-4a9a-b75b-ffe568c4f6f6上线，课程Artifact在线预览改走后端API；前端41项测试、build、lint通过。N100后台仍经Worker写R2，R2原件988对象未删除。
+- 开发仓库仍 D:\Workspace\ClassFlow，已建 D:\App\ClassFlow 作为正式应用目录（暂置Debug测试程序），生产数据独立 D:\AppData\ClassFlow\production。Rust启动入口可在Tokio线程创建前读取受ACL保护的backend.env和windows-overrides.env，不需要常驻PowerShell；缺cutover-approved.flag时拒绝Windows生产目录启动。当前正式数据库缺失、哨兵缺失，生产不可意外运行。
+- 当前Windows账户已登记三个普通用户级Task Scheduler任务：ClassFlow-API（登录自启、异常重启3次）、ClassFlow-Worker（每10分钟）、ClassFlow-Auth（每小时）；全部Disabled、IgnoreNew，未启用；此前NSSM管理员服务审批DENY不绕过。Windows正式API端口18788避开PocketTTY的8787。Win-Laptop Cloudflare Tunnel已新增classflow-backend.zjhstudio.com到127.0.0.1:18788的Ingress，但DNS依旧指向校园CampusBox，不影响线上。
+- GitHub Actions CI已加入Rust/TS tests/build/CLI-help校验并推送，Web CI已通过，Rust CI在执行。Rust Release首次单任务离线构建中；本地用户进程优先级设为BelowNormal避免挤占使用。
+
+## 尚待完成
+
+- N100 classflow-backend-standby仍是唯一生产，SQLite375 task（348成功、17提交音频失败、8历史录播404、2旧ASR失败），当前没有切换DNS或启用Windows Worker。必须先完成最终Release验收，停N100并SQLite一致备份+最新Session拷贝到Windows后才能启用新任务/DNS。
+- R2不可现在清桶；N100旧后端仍在写Worker Artifact，Push订阅已搬D1但新路由授权端到端Push尚须验证。切Windows Local稳定后移除R2私有写路由/绑定，核验delta再退役。
+- RecordHub/RecorderHub已有import-aligned真实强制对齐能力，但尚未接ClassFlow安全可重试outbox；旧ASR JSON中的token/timestamp样例为空，不能假造时间轴，不能在RecordHub归档前删除SQLite原文。源码大模块拆分和数据瘦身仍需继续。
+
 # 2026-12-04：校外访问与 Windows 预迁移
 
 - 【16:12 最终状态】Windows 正式端口改为 `127.0.0.1:18788`，避免占用现有 `pockettty-api.zjhstudio.com` 映射的 Windows 8787。已预置 `D:\AppData\ClassFlow\production` 的私有凭据、Session、课表和 Windows overrides，但**故意没有放正式数据库或 backend.exe，也没有启动生产实例**。
