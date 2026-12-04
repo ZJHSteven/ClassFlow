@@ -356,41 +356,22 @@ describe('worker proxy', () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
-  it('应该直接通过 Worker 绑定的 R2 返回课程总稿，避免再次回打私有 Worker 接口', async () => {
-    await defaultEnv.ARTIFACTS?.put(
-      'courses/demo/course.md',
-      new TextEncoder().encode('# cached course').buffer,
-      {
-        httpMetadata: {
-          contentType: 'text/markdown; charset=utf-8',
-        },
-      },
-    )
-
-    const fetchMock = vi.fn(async () =>
-      new Response(
-        JSON.stringify({
-          merged_markdown_path: 'courses/demo/course.md',
-          manifest_path: 'courses/demo/manifest.json',
-        }),
-        {
-          status: 200,
-          headers: {
-            'content-type': 'application/json; charset=utf-8',
-          },
-        },
-      ),
-    )
+  it('课程产物透传后端，支持N100 R2及Windows Local而不经Worker直接读取R2', async () => {
+    // 若前端仍直接读R2，此测试会从旧缓存返回错误正文；正确实现只信任后端。
+    await defaultEnv.ARTIFACTS?.put('courses/demo/course.md',
+      new TextEncoder().encode('# stale R2 copy').buffer)
+    const fetchMock = vi.fn(async () => new Response('# current backend course',
+      { status: 200, headers: { 'content-type': 'text/markdown; charset=utf-8' } }))
     vi.stubGlobal('fetch', fetchMock)
-
     const response = await handleWorkerRequest(
       new Request('https://worker.example.com/api/v1/courses/demo%7Ccourse/artifacts/course.md'),
       defaultEnv,
     )
-
     expect(response.status).toBe(200)
-    expect(await response.text()).toBe('# cached course')
+    expect(await response.text()).toBe('# current backend course')
     expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(String(fetchMock.mock.calls[0]?.[0] ?? '')).toBe('https://backend.example.com/api/v1/courses/demo%7Ccourse')
+    expect(String(fetchMock.mock.calls[0]?.[0] ?? '')).toBe(
+      'https://backend.example.com/api/v1/courses/demo%7Ccourse/artifacts/course.md',
+    )
   })
 })
