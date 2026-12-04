@@ -323,12 +323,54 @@ fn spawn_workers_placeholder() -> TaskQueue {
 }
 
 fn init_tracing() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "backend=info,tower_http=info".into()),
-        )
-        .try_init();
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "backend=info,tower_http=info".into());
+    if std::env::var("CLASSFLOW_FILE_LOGGING_ENABLED").as_deref() == Ok("true") {
+        // 计划任务直接运行 Rust，不再有 PowerShell 常驻父进程接管 stdout。
+        // 使用按日期存储的小体积本地日志文件，保存异常退出前的最后错误。
+        // 每次写日志时短暂打开文件，常驻内存不增加后台日志队列或专用线程。
+        let log_dir = std::path::PathBuf::from("./logs");
+        let _ = std::fs::create_dir_all(&log_dir);
+        if let Ok(entries) = std::fs::read_dir(&log_dir) {
+            let ttl = std::time::Duration::from_secs(14 * 24 * 3600);
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.file_name().is_some_and(|name| {
+                    let value = name.to_string_lossy();
+                    value.starts_with("classflow-") && value.ends_with(".log")
+                }) {
+                    continue;
+                }
+                if entry.metadata().ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .and_then(|when| when.elapsed().ok())
+                    .is_some_and(|age| age > ttl)
+                {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        let make_writer = move || -> Box<dyn std::io::Write + Send> {
+            let name = format!("classflow-{}.log", chrono::Local::now().format("%Y-%m-%d"));
+            let path = log_dir.join(name);
+            // 单日超过 4MiB 时暂停追加，防止无人值守的错误循环填满用户的 D 盘。
+            if std::fs::metadata(&path).is_ok_and(|meta| meta.len() >= 4 * 1024 * 1024) {
+                return Box::new(std::io::sink());
+            }
+            match std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                Ok(file) => Box::new(file),
+                Err(_) => Box::new(std::io::stderr()),
+            }
+        };
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(make_writer)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .try_init();
+    }
 }
 
 async fn shutdown_signal() {
