@@ -38,6 +38,6 @@ pub mod smartclass_session;
 pub mod summary_email;
 pub mod worker;
 
-pub use app::{AppState, build_app, run_server, run_api_only, run_worker_once};
+pub use app::{AppState, build_app, run_api_only, run_server, run_worker_once};
 pub use config::AppConfig;
 pub use error::{AppError, AppResult};
