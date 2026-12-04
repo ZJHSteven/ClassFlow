@@ -1,4 +1,23 @@
-# 2026-12-04 晚｜Windows 轻量 ClassFlow 重构与迁移状态
+# 2026-12-04 22:20 后｜ClassFlow 当前状态（以下历史记录仅供追溯）
+
+## 最新结论
+
+- **生产已从校园 N100 迁移至 Windows**：N100 ClassFlow 停止写入，Cloudflare Tunnel 与正式 PWA 使用 Windows；唯一的 Windows 用户级计划任务为 ClassFlow-Daemon。它自身每600秒扫描 SmartClass、每3600秒检查登录，没有重型常驻Worker。
+- **任务已350条成功**：12月4日神经系统与11月30日实验诊断学两条校内上传HTTP502/524失败均已在 Windows 本地 CapsWriter 完成恢复，生产 SQLite 为350 succeeded、15条待人工确认重跑的迁移上传失败、8条旧资源不可用、2条旧ASR无有效片段。后面17条迁移失败只重试2条，剩余15条不应误称已成功。
+- **并发优化（本轮）**：Daemon 源码之前把课程同时执行数硬夹到3，而配置设4；现允许最多10门实际待处理课程并行、仍保持空闲零Worker，生产将通过配置 CLASSFLOW_TASK_WORKER_COUNT=10 生效。每门录播仍最多8路Range连接，不无谓放大成每节16/32路。
+- **下载真实测速**：Windows对 tmuvod.smartclass.cn:8010、IP 202.113.57.157 的Range直连（16MiB/连接，HTTP206）测得1连接1.38MiB/s，4连接4.02MiB/s，8连接5.69MiB/s，10连接6.02MiB/s。8→10增速仅约6%，课程并发改善排队，但不能突破总网路带宽。
+- **内存**：Windows Daemon隔离空闲工作集13.12MiB、私有4.79MiB；生产温机工作集约20-24MiB、私有约13MiB。过去两条实际转录的Worker各约13-14MiB常驻部分；下载/抽音频产生额外短期aria2/FFmpeg进程，ASR模型不加载到ClassFlow主进程。没有必要为了几MiB而引入易故障的激进优化。
+- **前端文案**：首页/SmartClass会话卡从油猴脚本、N1、浏览器桥改成Windows Daemon自动发现、按需Worker，已增加UI回归测试。
+- **存储、Push**：986个旧产物已迁入Windows Local，GitHub提供离线Notes；iPhone WebPush唯一订阅在Windows SQLite，本地状态和密钥可自动更新，Cloudflare Worker只负责签名投递，不绑定R2/D1。历史R2桶仍保留作为去重和RecordHub归档前的安全回滚保障。
+
+## 后续事项
+
+- 生产10门并发版Release回归、部署和核验；检查目前空闲内存与前端实际公网文案；继续只针对可恢复的15条N100上传失败课程进行人工确认重试（此前批量调用遭安全检查阻止，不绕过修改数据库）。
+- 后续将课程业务产物收敛为每课ASR/Notes/摘要Markdown各一份，真实音频/时间轴入RecordHub并校验后再去掉SQLite重复原文/分段JSON，最终安全删除历史R2对象。
+
+---
+
+# 2026-12-04 晚｜Windows 轻量 ClassFlow 重构与迁移状态（历史快照，已被上文覆盖）
 
 ## 已验证
 
