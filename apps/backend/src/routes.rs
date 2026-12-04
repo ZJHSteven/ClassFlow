@@ -68,6 +68,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/smartclass/auth", get(get_smartclass_auth))
         .route("/smartclass/captcha", get(get_smartclass_captcha))
         .route("/smartclass/login", post(login_smartclass))
+        .route(
+            "/push/subscriptions",
+            get(get_push_subscriptions)
+                .post(upsert_push_subscription)
+                .delete(delete_push_subscription),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -77,6 +83,68 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/health", get(health))
         .nest("/api/v1", protected_routes)
         .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct PushKeys {
+    p256dh: String,
+    auth: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushSubscription {
+    endpoint: String,
+    expiration_time: Option<i64>,
+    keys: PushKeys,
+}
+
+#[derive(Deserialize)]
+struct PushUpsertPayload {
+    subscription: PushSubscription,
+}
+
+#[derive(Deserialize)]
+struct PushDeletePayload {
+    endpoint: String,
+}
+
+async fn get_push_subscriptions(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
+    let subscription = state.repo.get_push_subscription().await?;
+    Ok(Json(
+        json!({"subscriptions": subscription.into_iter().collect::<Vec<_>>() }),
+    ))
+}
+
+async fn upsert_push_subscription(
+    State(state): State<AppState>,
+    Json(input): Json<PushUpsertPayload>,
+) -> AppResult<impl IntoResponse> {
+    let value = state
+        .repo
+        .upsert_push_subscription(
+            &input.subscription.endpoint,
+            &input.subscription.keys.p256dh,
+            &input.subscription.keys.auth,
+            input.subscription.expiration_time,
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"ok": true, "result": value})),
+    ))
+}
+
+async fn delete_push_subscription(
+    State(state): State<AppState>,
+    Json(input): Json<PushDeletePayload>,
+) -> AppResult<impl IntoResponse> {
+    let deleted = state.repo.delete_push_subscription(&input.endpoint).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "deleted": deleted,
+        "subscriptionCount": if deleted { 0 } else { state.repo.get_push_subscription().await?.is_some() as i32 },
+    })))
 }
 
 /// 返回 N1 当前 SmartClass Session 是否存在、是否仍可用。

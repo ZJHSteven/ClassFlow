@@ -2,10 +2,10 @@
 ClassFlow 轻量常驻调度器：Windows Task Scheduler 只负责托管一个 Daemon。
 
 本模块只保留 Tokio 定时器、少量课程键字符串及子进程句柄：
-1. 每十分钟唤醒一次扫描子进程并补上需要执行的课程；
+1. Daemon 内部每十分钟执行轻量扫描，不为空扫描启动子进程；
 2. 每门课一个独立 OS Worker 进程，课程内的多片段按顺序处理；
 3. 最多同时处理 CLASSFLOW_TASK_WORKER_COUNT 门不同课程；
-4. 登录检查、Notes/摘要/通知由短寿命子进程承担；
+4. 登录检查直接在 Daemon 内执行；只有数据库有笔记/通知待办才启动短寿命 Worker；
 5. 所有子进程结束时释放全部占用内存，常驻主程序不会常年保留重型对象。
 
 所有子进程从与 Daemon 相同的生产目录启动、从同一个 SQLite 恢复工作。
@@ -15,19 +15,18 @@ ClassFlow 轻量常驻调度器：Windows Task Scheduler 只负责托管一个 D
 use std::{
     collections::{HashMap, HashSet},
     process::ExitStatus,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
 use tokio::{process::Command, task::JoinSet, time::MissedTickBehavior};
 use tracing::{info, warn};
 
-use crate::{config::AppConfig, repository::Repository};
+use crate::{app::AppState, repository::Repository, smartclass::scan_smartclass_once};
 
 /// 进程结束事件统一发给轻量协调器：不在协程中保留完整音频/JSON/ASR 对象。
 enum ChildFinished {
-    Scan(Result<ExitStatus, std::io::Error>),
-    Auth(Result<ExitStatus, std::io::Error>),
+    Scan(Result<(), String>),
+    Auth(bool),
     Housekeeping(Result<ExitStatus, std::io::Error>),
     Course(String, Result<ExitStatus, std::io::Error>),
 }
@@ -78,11 +77,16 @@ async fn start_available_courses(
     }
 }
 
-pub fn spawn_supervisor(repo: Repository, config: Arc<AppConfig>) {
+pub fn spawn_supervisor(state: AppState) {
     tokio::spawn(async move {
-        let max_concurrent = config.task_worker_count.clamp(1, 8);
+        let repo = state.repo.clone();
+        let config = state.config.clone();
+        // 常驻内存优先：只有真正有多门不同课程待处理时才扩容独立 Worker。
+        // 单门课一律只有一个进程；上限适中，避免瞬间复制很多网络/ASR对象。
+        let max_concurrent = config.task_worker_count.clamp(1, 3);
         // 任务计划程序只拉起 Daemon；所有下述时间间隔完全属于本进程内部。
-        let mut poll = tokio::time::interval(Duration::from_secs(600));
+        let poll_secs = config.smartclass_poll_interval_secs.max(60);
+        let mut poll = tokio::time::interval(Duration::from_secs(poll_secs));
         poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut auth = tokio::time::interval(Duration::from_secs(3600));
         auth.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -94,24 +98,39 @@ pub fn spawn_supervisor(repo: Repository, config: Arc<AppConfig>) {
         let mut auth_running = false;
 
         info!(
-            "ClassFlow 内部调度器已启动：课程扫描10分钟，认证检查60分钟，课程并行上限={max_concurrent}"
+            "ClassFlow 内部调度器已启动：课程扫描{poll_secs}秒，认证检查60分钟，课程并行上限={max_concurrent}"
         );
         loop {
             tokio::select! {
                 _ = poll.tick() => {
                     if config.smartclass_collector_enabled && !scanning {
                         scanning = true;
-                        children.spawn(async {
-                            ChildFinished::Scan(run_child(vec!["--scan-once".into()]).await)
+                        let state = state.clone();
+                        children.spawn(async move {
+                            // 只分配当前一次扫描所需网络请求，结束后释放。
+                            // 不启动 OS Worker，也不持有 FFmpeg/ASR/笔记上下文。
+                            let result = scan_smartclass_once(state.clone()).await;
+                            if state.config.schedule_monitor_enabled {
+                                if let Err(error) = crate::class_monitor::audit_classes(&state).await {
+                                    warn!("课表覆盖率巡检失败: {error}");
+                                }
+                            }
+                            ChildFinished::Scan(result.map_err(|error| error.to_string()))
                         });
                     }
                     if !housekeeping {
-                        housekeeping = true;
-                        children.spawn(async {
-                            ChildFinished::Housekeeping(
-                                run_child(vec!["--housekeeping-once".into()]).await,
-                            )
-                        });
+                        match repo.has_housekeeping_work().await {
+                            Ok(true) => {
+                                housekeeping = true;
+                                children.spawn(async {
+                                    ChildFinished::Housekeeping(
+                                        run_child(vec!["--housekeeping-once".into()]).await,
+                                    )
+                                });
+                            }
+                            Ok(false) => {} // 没有笔记/通知工作，不启动重型进程。
+                            Err(error) => warn!("检测待办笔记/通知失败: {error}"),
+                        }
                     }
                     start_available_courses(
                         &repo, &mut running_courses, &mut cooldown, &mut children, max_concurrent,
@@ -120,16 +139,22 @@ pub fn spawn_supervisor(repo: Repository, config: Arc<AppConfig>) {
                 _ = auth.tick() => {
                     if !auth_running && config.smartclass_collector_enabled {
                         auth_running = true;
-                        children.spawn(async {
-                            ChildFinished::Auth(run_child(vec!["--auth-check".into()]).await)
+                        let session = state.smartclass_session.clone();
+                        children.spawn(async move {
+                            let authenticated = if let Some(manager) = session {
+                                manager.auth_status().await.authenticated
+                            } else { false };
+                            ChildFinished::Auth(authenticated)
                         });
                     }
                 }
                 result = children.join_next(), if !children.is_empty() => {
                     match result {
-                        Some(Ok(ChildFinished::Scan(exit))) => {
+                        Some(Ok(ChildFinished::Scan(result))) => {
                             scanning = false;
-                            log_child_exit("录播扫描", &exit);
+                            if let Err(error) = result {
+                                warn!("Daemon 内部 SmartClass 扫描失败: {error}");
+                            }
                             // 扫描刚刚写入 pending 时立即调度，不必等待下一次十分钟 tick。
                             start_available_courses(
                                 &repo, &mut running_courses, &mut cooldown, &mut children, max_concurrent,
@@ -139,9 +164,11 @@ pub fn spawn_supervisor(repo: Repository, config: Arc<AppConfig>) {
                             housekeeping = false;
                             log_child_exit("Notes/通知周期", &exit);
                         }
-                        Some(Ok(ChildFinished::Auth(exit))) => {
+                        Some(Ok(ChildFinished::Auth(authenticated))) => {
                             auth_running = false;
-                            log_child_exit("SmartClass登录检查", &exit);
+                            if !authenticated {
+                                warn!("SmartClass 登录态检查未通过，后续扫描将持续重试并记录告警");
+                            }
                         }
                         Some(Ok(ChildFinished::Course(key, exit))) => {
                             running_courses.remove(&key);

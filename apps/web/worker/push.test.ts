@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
-import { buildStagePushPayload, dispatchStageEvent, type StageEventWebhookPayload } from './push'
+import { buildStagePushPayload, dispatchStageEvent, upsertPushSubscription, deletePushSubscription, type StageEventWebhookPayload } from './push'
 
 function event(overrides: Partial<StageEventWebhookPayload> = {}): StageEventWebhookPayload {
   return {
@@ -18,6 +18,37 @@ function event(overrides: Partial<StageEventWebhookPayload> = {}): StageEventWeb
 }
 
 describe('ClassFlow Web Push', () => {
+  it('iPhone 订阅变更时覆盖 Windows 唯一槽位，不占用 D1/R2', async () => {
+    let subscription: { endpoint: string, expirationTime: null, keys: { p256dh: string, auth: string } } | null = null
+    const backend = vi.fn(async (_url: string, options: RequestInit) => {
+      expect(String(_url)).toBe('https://backend.example.com/api/v1/push/subscriptions')
+      expect(new Headers(options.headers).get('Authorization')).toBe('Bearer backend-private-token')
+      const body = options.body ? JSON.parse(String(options.body)) : null
+      if (options.method === 'POST') subscription = body.subscription
+      if (options.method === 'DELETE') subscription = null
+      return new Response(JSON.stringify({
+        ok: true,
+        result: { id: 'push-primary', subscriptionCount: 1 },
+        subscriptions: subscription ? [subscription] : [],
+        deleted: true,
+        subscriptionCount: subscription ? 1 : 0,
+      }), { status: options.method === 'POST' ? 201 : 200 })
+    })
+    vi.stubGlobal('fetch', backend)
+    const env = { BACKEND_BASE_URL: 'https://backend.example.com', BACKEND_TOKEN: 'backend-private-token' }
+    try {
+      const first = { endpoint: 'https://web.push.apple.com/first', expirationTime: null, keys: { p256dh: 'first-key', auth: 'first-auth' } }
+      const rotated = { endpoint: 'https://web.push.apple.com/second', expirationTime: null, keys: { p256dh: 'second-key', auth: 'second-auth' } }
+      expect(await upsertPushSubscription(env, first)).toMatchObject({ subscriptionCount: 1 })
+      expect(await upsertPushSubscription(env, rotated)).toMatchObject({ subscriptionCount: 1 })
+      expect(subscription).toEqual(rotated)
+      expect(backend).toHaveBeenCalledTimes(2)
+      expect(await deletePushSubscription(env, rotated.endpoint)).toMatchObject({ deleted: true })
+      expect(subscription).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
   it('整堂 Notes 成功应该生成高信号完成通知', () => {
     const payload = buildStagePushPayload(event(), 'https://classflow.zjhstudio.com')
     expect(payload.notification.title).toBe('实验诊断学 · 笔记完成')

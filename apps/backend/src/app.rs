@@ -96,7 +96,7 @@ pub async fn run_daemon(config: AppConfig) -> AppResult<()> {
     tokio::fs::create_dir_all(&config.temp_root).await?;
     let _guard = acquire_named_lock(&config.temp_root, "classflow-daemon.lock")?;
     let state = build_state_with_mode(config, false).await?;
-    crate::supervisor::spawn_supervisor(state.repo.clone(), state.config.clone());
+    crate::supervisor::spawn_supervisor(state.clone());
     let router = build_app(state.clone());
     let listener = tokio::net::TcpListener::bind(state.config.bind_addr).await?;
     info!(

@@ -4,30 +4,23 @@
  * 设计目标：
  * 1. 浏览器只负责登记标准 PushSubscription，不接触 VAPID 私钥。
  * 2. ClassFlow backend 继续使用现有 stage_events outbox，并把高信号事件 POST 到 Worker。
- * 3. 正式使用 D1 存储订阅：每个 endpoint 单独 upsert/delete，避免 R2 单 JSON 并发覆盖。
- * 4. 若 D1 不可用，应明确报错并保留待通知事件，绝不静默退回已经退役的 R2。
+ * 3. iOS PushSubscription 可能轮换，但不是固定的 VAPID 私钥。
+ *    设备状态仅保存在 Windows SQLite，Cloudflare Worker 负责无状态签名和推送。
+ * 4. 注册和读取都通过受 Bearer/CF Access 双层保护的 Windows API 完成。
  *
  * Worker 无需在 Windows 常驻；Windows 后端只提交状态事件，由 Cloudflare 推送。
  */
 import webpush from 'web-push'
 
 export interface PushEnv {
-  PUSH_DB?: D1PushDatabase
+  BACKEND_BASE_URL?: string
+  BACKEND_TOKEN?: string
+  CF_ACCESS_CLIENT_ID?: string
+  CF_ACCESS_CLIENT_SECRET?: string
   VAPID_PUBLIC_KEY?: string
   VAPID_PRIVATE_KEY?: string
   VAPID_SUBJECT?: string
   CLASSFLOW_PUBLIC_ORIGIN?: string
-}
-
-/** D1 绑定的可测试最小接口，开发测试不依赖 Cloudflare 运行时。 */
-export interface D1PushDatabase {
-  prepare(sql: string): {
-    bind(...params: Array<string | number | null>): {
-      all<T>(): Promise<{ results: T[] }>
-      first<T>(): Promise<T | null>
-      run(): Promise<{ meta?: { changes?: number } }>
-    }
-  }
 }
 
 export interface BrowserPushSubscriptionInput {
@@ -49,17 +42,6 @@ interface StoredPushSubscription extends BrowserPushSubscriptionInput {
 interface SubscriptionStore {
   version: 1
   subscriptions: StoredPushSubscription[]
-}
-
-interface PushRow {
-  id: string
-  endpoint: string
-  p256dh: string
-  auth: string
-  expiration_time: number | null
-  user_agent: string | null
-  created_at: string
-  updated_at: string
 }
 
 export interface StageEventWebhookPayload {
@@ -86,9 +68,28 @@ interface DeclarativePushPayload {
   }
 }
 
-function requirePushDb(env: PushEnv): D1PushDatabase {
-  if (!env.PUSH_DB) throw new Error('Cloudflare D1 PUSH_DB 未配置，Web Push 无法保存订阅')
-  return env.PUSH_DB
+async function callSubscriptionBackend(env: PushEnv, method: 'GET' | 'POST' | 'DELETE', body?: unknown): Promise<unknown> {
+  if (!env.BACKEND_BASE_URL || !env.BACKEND_TOKEN) {
+    throw new Error('Windows ClassFlow Web Push 订阅接口未配置')
+  }
+  const headers = new Headers({
+    Authorization: `Bearer ${env.BACKEND_TOKEN}`,
+    'content-type': 'application/json',
+    'cache-control': 'no-store',
+  })
+  if (env.CF_ACCESS_CLIENT_ID && env.CF_ACCESS_CLIENT_SECRET) {
+    headers.set('CF-Access-Client-Id', env.CF_ACCESS_CLIENT_ID)
+    headers.set('CF-Access-Client-Secret', env.CF_ACCESS_CLIENT_SECRET)
+  }
+  const endpoint = new URL('/api/v1/push/subscriptions', env.BACKEND_BASE_URL)
+  const response = await fetch(endpoint.toString(), {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    redirect: 'manual',
+  })
+  if (!response.ok) throw new Error(`Windows ClassFlow PushSubscription HTTP ${response.status}`)
+  return response.json()
 }
 
 function requirePushConfig(env: PushEnv) {
@@ -117,29 +118,13 @@ function assertSubscription(input: BrowserPushSubscriptionInput): void {
   }
 }
 
-async function idForEndpoint(endpoint: string): Promise<string> {
-  const digest = new Uint8Array(
-    await crypto.subtle.digest('SHA-256', new TextEncoder().encode(endpoint)),
-  )
-  return `push-${[...digest].map((value) => value.toString(16).padStart(2, '0')).join('')}`
-}
-
 async function readStore(env: PushEnv): Promise<SubscriptionStore> {
-  // D1 数据库是唯一订阅来源：无需 R2 绑定/JSON 双写，也不会发生全量覆盖竞态。
-  const result = await requirePushDb(env).prepare(
-    'SELECT id, endpoint, p256dh, auth, expiration_time, user_agent, created_at, updated_at FROM push_subscriptions',
-  ).bind().all<PushRow>()
+  const result = await callSubscriptionBackend(env, 'GET') as {
+    subscriptions?: StoredPushSubscription[]
+  }
   return {
     version: 1,
-    subscriptions: result.results.map(row => ({
-      id: row.id,
-      endpoint: row.endpoint,
-      keys: { p256dh: row.p256dh, auth: row.auth },
-      expirationTime: row.expiration_time,
-      userAgent: row.user_agent,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    })),
+    subscriptions: Array.isArray(result.subscriptions) ? result.subscriptions : [],
   }
 }
 
@@ -149,30 +134,18 @@ export async function upsertPushSubscription(
   userAgent?: string | null,
 ) {
   assertSubscription(input)
-  const db = requirePushDb(env)
-  const now = new Date().toISOString()
-  const id = await idForEndpoint(input.endpoint)
-  // 按端点幂等更新，created_at 保持初次值；并发订阅不会互相覆盖。
-  await db.prepare(
-    'INSERT INTO push_subscriptions (id, endpoint, p256dh, auth, expiration_time, user_agent, created_at, updated_at) '
-    + 'VALUES (?, ?, ?, ?, ?, ?, ?, ?) '
-    + 'ON CONFLICT(endpoint) DO UPDATE SET '
-    + 'p256dh=excluded.p256dh, auth=excluded.auth, expiration_time=excluded.expiration_time, '
-    + 'user_agent=COALESCE(excluded.user_agent, push_subscriptions.user_agent), updated_at=excluded.updated_at',
-  ).bind(id, input.endpoint, input.keys.p256dh, input.keys.auth,
-    input.expirationTime ?? null, userAgent?.slice(0, 512) ?? null, now, now).run()
-  const count = await db.prepare('SELECT count(*) AS count FROM push_subscriptions')
-    .bind().first<{ count: number }>()
-  return { id, subscriptionCount: count?.count ?? 0 }
+  const result = await callSubscriptionBackend(env, 'POST', {
+    subscription: input,
+    userAgent: userAgent?.slice(0, 512) ?? null,
+  }) as { result: { id: string, subscriptionCount: number } }
+  return result.result
 }
 
 export async function deletePushSubscription(env: PushEnv, endpoint: string) {
-  const db = requirePushDb(env)
-  const result = await db.prepare('DELETE FROM push_subscriptions WHERE endpoint=?')
-    .bind(endpoint).run()
-  const count = await db.prepare('SELECT count(*) AS count FROM push_subscriptions')
-    .bind().first<{ count: number }>()
-  return { deleted: (result.meta?.changes ?? 0) > 0, subscriptionCount: count?.count ?? 0 }
+  return await callSubscriptionBackend(env, 'DELETE', { endpoint }) as {
+    deleted: boolean
+    subscriptionCount: number
+  }
 }
 
 function asWebPushSubscription(record: StoredPushSubscription): webpush.PushSubscription {
@@ -348,10 +321,10 @@ export async function dispatchStageEvent(env: PushEnv, event: StageEventWebhookP
     }
   }
 
-  for (const endpoint of deadEndpoints) {
-    // D1 删除单行，无整份 JSON 回写，也不会覆盖同时注册的设备。
-    await requirePushDb(env).prepare('DELETE FROM push_subscriptions WHERE endpoint=?')
-      .bind(endpoint).run()
+  if (deadEndpoints.size > 0) {
+    // Web Push 订阅失效时让 outbox 显示失败，待手机重新登记新 endpoint；
+    // 不把唯一订阅静默删除，否则会造成无法解释的通知缺失。
+    throw new Error('iPhone Web Push 订阅失效（HTTP 404/410），请重新订阅')
   }
 
   // 只要还有活订阅但某台设备发送失败，就向 backend 返回失败，让现有 outbox 退避重试。

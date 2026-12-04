@@ -217,6 +217,17 @@ impl Repository {
             CREATE INDEX IF NOT EXISTS idx_stage_events_delivery
                 ON stage_events(delivery_status, next_attempt_at, created_at);
 
+            -- Web Push 订阅是可能轮换的设备状态，不是固定 VAPID 密钥。
+            -- 只维护当前这一部手机，不占用 Cloudflare D1/R2 数据库资源。
+            CREATE TABLE IF NOT EXISTS push_subscriptions (
+                slot INTEGER PRIMARY KEY CHECK(slot=1),
+                endpoint TEXT NOT NULL,
+                p256dh TEXT NOT NULL,
+                auth TEXT NOT NULL,
+                expiration_time INTEGER,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS lecture_notes (
                 lecture_key TEXT PRIMARY KEY,
                 course_key TEXT NOT NULL,
@@ -594,6 +605,110 @@ impl Repository {
             .into_iter()
             .map(|row| row.get::<String, _>("course_key"))
             .collect())
+    }
+
+    /// 主进程只执行一次轻量 EXISTS，判断本轮是否真的有笔记/邮件/Push 待办，
+    /// 没有事件时绝不每十分钟拉起一个空转的重型 Housekeeping Worker。
+    pub async fn has_housekeeping_work(&self) -> AppResult<bool> {
+        let value: i64 = sqlx::query_scalar(
+            "SELECT (
+               EXISTS(SELECT 1 FROM lecture_notes
+                      WHERE status IN ('pending','generating','publishing'))
+               OR EXISTS(SELECT 1 FROM stage_events
+                         WHERE delivery_status='pending'
+                           AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+               OR EXISTS(SELECT 1 FROM lecture_notes
+                         WHERE status='succeeded' AND summary_markdown IS NOT NULL
+                           AND summary_email_sent_at IS NULL
+                           AND summary_email_attempt_count < 4)
+               OR EXISTS(SELECT 1 FROM tasks t
+                         WHERE t.status='succeeded' AND t.date >= date('now','-2 days')
+                           AND NOT EXISTS(SELECT 1 FROM lecture_notes n
+                                          WHERE n.course_key=t.course_key AND n.date=t.date))
+             )",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(value != 0)
+    }
+
+    /// 当前唯一 iPhone 的订阅，由受 Bearer 保护的 Cloudflare Worker 路由操作。
+    /// 需要支持 endpoint 与密钥的不定期轮换，但不引入 D1、R2 或第三方持久化。
+    pub async fn get_push_subscription(&self) -> AppResult<Option<serde_json::Value>> {
+        use sha2::{Digest, Sha256};
+        let row = sqlx::query(
+            "SELECT endpoint, p256dh, auth, expiration_time FROM push_subscriptions WHERE slot=1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|row| {
+            let endpoint = row.get::<String, _>("endpoint");
+            let digest = Sha256::digest(endpoint.as_bytes());
+            serde_json::json!({
+                "id": format!("push-{}", hex::encode(digest)),
+                "endpoint": endpoint,
+                "keys": {
+                    "p256dh": row.get::<String, _>("p256dh"),
+                    "auth": row.get::<String, _>("auth")
+                },
+                "expirationTime": row.get::<Option<i64>, _>("expiration_time"),
+                "userAgent": null,
+                "createdAt": "",
+                "updatedAt": ""
+            })
+        }))
+    }
+
+    pub async fn upsert_push_subscription(
+        &self,
+        endpoint: &str,
+        p256dh: &str,
+        auth: &str,
+        expiration_time: Option<i64>,
+    ) -> AppResult<serde_json::Value> {
+        use sha2::{Digest, Sha256};
+        let endpoint_url = reqwest::Url::parse(endpoint)
+            .map_err(|_| AppError::BadRequest("无效的 Web Push endpoint URL".into()))?;
+        if endpoint_url.scheme() != "https"
+            || !endpoint_url.username().is_empty()
+            || endpoint_url.password().is_some()
+            || endpoint_url.host_str().is_none()
+            || p256dh.trim().is_empty()
+            || auth.trim().is_empty()
+            || endpoint.len() > 4096
+            || p256dh.len() > 512
+            || auth.len() > 512
+        {
+            return Err(AppError::BadRequest("无效的 Web Push 订阅数据".into()));
+        }
+        sqlx::query(
+            "INSERT INTO push_subscriptions(slot, endpoint, p256dh, auth, expiration_time, updated_at)
+             VALUES(1, ?, ?, ?, ?, ?)
+             ON CONFLICT(slot) DO UPDATE SET endpoint=excluded.endpoint,
+             p256dh=excluded.p256dh, auth=excluded.auth,
+             expiration_time=excluded.expiration_time, updated_at=excluded.updated_at",
+        )
+        .bind(endpoint)
+        .bind(p256dh)
+        .bind(auth)
+        .bind(expiration_time)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        let digest = Sha256::digest(endpoint.as_bytes());
+        Ok(serde_json::json!({
+            "id": format!("push-{}", hex::encode(digest)),
+            "subscriptionCount": 1
+        }))
+    }
+
+    pub async fn delete_push_subscription(&self, endpoint: &str) -> AppResult<bool> {
+        let result = sqlx::query("DELETE FROM push_subscriptions WHERE slot=1 AND endpoint=?")
+            .bind(endpoint)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     /// 仅恢复已经通过文件锁确认“本课程没有其他 Worker”的运行中任务。
@@ -2719,6 +2834,45 @@ mod tests {
         Repository::connect("sqlite::memory:")
             .await
             .expect("内存数据库应该创建成功")
+    }
+
+    #[tokio::test]
+    async fn push_subscription_rotates_in_single_sqlite_slot() {
+        let repo = repo().await;
+        let first = repo
+            .upsert_push_subscription("https://web.push.apple.com/a", "p256dh-a", "auth-a", None)
+            .await
+            .expect("注册第一个 iPhone 订阅");
+        assert_eq!(first["subscriptionCount"], 1);
+        let second = repo
+            .upsert_push_subscription("https://web.push.apple.com/b", "p256dh-b", "auth-b", None)
+            .await
+            .expect("iOS 更换订阅后自动覆盖，而不是新建 D1 记录");
+        assert_eq!(second["subscriptionCount"], 1);
+        let current = repo
+            .get_push_subscription()
+            .await
+            .expect("读取")
+            .expect("存在");
+        assert_eq!(current["endpoint"], "https://web.push.apple.com/b");
+        assert_eq!(current["keys"]["p256dh"], "p256dh-b");
+        assert!(
+            !repo
+                .delete_push_subscription("https://web.push.apple.com/a")
+                .await
+                .unwrap()
+        );
+        assert!(
+            repo.delete_push_subscription("https://web.push.apple.com/b")
+                .await
+                .unwrap()
+        );
+        assert!(repo.get_push_subscription().await.unwrap().is_none());
+        assert!(
+            repo.upsert_push_subscription("http://not-secure", "key", "auth", None)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
