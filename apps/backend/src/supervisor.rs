@@ -12,7 +12,12 @@ ClassFlow 轻量常驻调度器：Windows Task Scheduler 只负责托管一个 D
 即使系统崩溃，课程级 OS 文件锁可以阻止两个进程对同一门课同时写入。
 */
 
-use std::{collections::HashSet, process::ExitStatus, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    process::ExitStatus,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use tokio::{process::Command, task::JoinSet, time::MissedTickBehavior};
 use tracing::{info, warn};
@@ -37,6 +42,7 @@ async fn run_child(args: Vec<String>) -> Result<ExitStatus, std::io::Error> {
 async fn start_available_courses(
     repo: &Repository,
     running: &mut HashSet<String>,
+    cooldown: &mut HashMap<String, Instant>,
     children: &mut JoinSet<ChildFinished>,
     max_concurrent: usize,
 ) {
@@ -50,9 +56,13 @@ async fn start_available_courses(
             return;
         }
     };
+    cooldown.retain(|_, retry_at| *retry_at > Instant::now());
     for key in keys {
         if running.len() >= max_concurrent {
             break;
+        }
+        if cooldown.contains_key(&key) {
+            continue;
         }
         if !running.insert(key.clone()) {
             continue;
@@ -78,6 +88,7 @@ pub fn spawn_supervisor(repo: Repository, config: Arc<AppConfig>) {
         auth.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut children = JoinSet::<ChildFinished>::new();
         let mut running_courses = HashSet::<String>::new();
+        let mut cooldown = HashMap::<String, Instant>::new();
         let mut scanning = false;
         let mut housekeeping = false;
         let mut auth_running = false;
@@ -103,7 +114,7 @@ pub fn spawn_supervisor(repo: Repository, config: Arc<AppConfig>) {
                         });
                     }
                     start_available_courses(
-                        &repo, &mut running_courses, &mut children, max_concurrent,
+                        &repo, &mut running_courses, &mut cooldown, &mut children, max_concurrent,
                     ).await;
                 }
                 _ = auth.tick() => {
@@ -121,7 +132,7 @@ pub fn spawn_supervisor(repo: Repository, config: Arc<AppConfig>) {
                             log_child_exit("录播扫描", &exit);
                             // 扫描刚刚写入 pending 时立即调度，不必等待下一次十分钟 tick。
                             start_available_courses(
-                                &repo, &mut running_courses, &mut children, max_concurrent,
+                                &repo, &mut running_courses, &mut cooldown, &mut children, max_concurrent,
                             ).await;
                         }
                         Some(Ok(ChildFinished::Housekeeping(exit))) => {
@@ -135,9 +146,18 @@ pub fn spawn_supervisor(repo: Repository, config: Arc<AppConfig>) {
                         Some(Ok(ChildFinished::Course(key, exit))) => {
                             running_courses.remove(&key);
                             log_child_exit(&format!("课程 {key}"), &exit);
+                            // 如果子进程没有拿到课程锁或配置失败，不能立即在
+                            // join_next() 分支中无限地重新启动同一课程。
+                            // 正常完成也给两秒冷却，防止误配置产生繁忙循环。
+                            let delay = if matches!(&exit, Ok(status) if status.success()) {
+                                Duration::from_secs(2)
+                            } else {
+                                Duration::from_secs(90)
+                            };
+                            cooldown.insert(key.clone(), Instant::now() + delay);
                             // 课程处理结束立即补足其它待处理课程，避免因并发上限排队10分钟。
                             start_available_courses(
-                                &repo, &mut running_courses, &mut children, max_concurrent,
+                                &repo, &mut running_courses, &mut cooldown, &mut children, max_concurrent,
                             ).await;
                         }
                         Some(Err(error)) => {
@@ -157,6 +177,6 @@ fn log_child_exit(label: &str, status: &Result<ExitStatus, std::io::Error>) {
     match status {
         Ok(exit) if exit.success() => info!("{label} 子进程完成，内存已释放"),
         Ok(exit) => warn!("{label} 子进程异常退出: {exit}；由 SQLite 检查点在下轮恢复"),
-        Err(error) => warn!("{label} 子进程启动失败: {error}；Daem on 保持运行并下轮重试"),
+        Err(error) => warn!("{label} 子进程启动失败: {error}；Daemon 保持运行并下轮重试"),
     }
 }
