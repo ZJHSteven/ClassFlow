@@ -159,6 +159,19 @@ function emitTaskSnapshot(instance = MockEventSource.instances[MockEventSource.i
   })
 }
 
+/**
+ * 回归验证：历史数据库阶段名 uploading_audio 不能泄漏成“跨校园网上传”的旧文案。
+ *
+ * 服务端仍使用旧枚举名兼容失败恢复状态机，但用户看到的是一项 ASR 转录任务。
+ */
+function emitLocalAsrSnapshot(instance = MockEventSource.instances[MockEventSource.instances.length - 1]) {
+  instance.emitOpen()
+  instance.emitJson('tasks_snapshot', {
+    tasks: [{ ...taskListPayload[0], stage: 'uploading_audio', progress_percent: 99 }],
+    generated_at: '2026-03-22T00:00:01Z',
+  })
+}
+
 function countTaskListRequests() {
   return fetchMock.mock.calls.filter(([input]) => {
     const requestUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
@@ -278,6 +291,19 @@ describe('App', () => {
   afterEach(() => {
     cleanup()
     vi.unstubAllGlobals()
+  })
+
+  it('本机ASR请求在任务台只显示转录，不显示旧音频上传标签', async () => {
+    render(<App />)
+    await waitFor(() => {
+      expect(MockEventSource.instances.length).toBeGreaterThan(0)
+    })
+    emitLocalAsrSnapshot()
+    await waitFor(() => {
+      expect(screen.getByText('ASR 转录')).toBeInTheDocument()
+    })
+    expect(screen.queryByText('上传音频')).not.toBeInTheDocument()
+    expect(screen.queryByText('上传进度')).not.toBeInTheDocument()
   })
 
   it('首页只展示Windows自动采集和按需Worker，不再宣传旧油猴/N1方案', async () => {
