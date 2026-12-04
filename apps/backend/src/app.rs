@@ -341,7 +341,9 @@ fn init_tracing() {
                 }) {
                     continue;
                 }
-                if entry.metadata().ok()
+                if entry
+                    .metadata()
+                    .ok()
                     .and_then(|meta| meta.modified().ok())
                     .and_then(|when| when.elapsed().ok())
                     .is_some_and(|age| age > ttl)
@@ -357,7 +359,11 @@ fn init_tracing() {
             if std::fs::metadata(&path).is_ok_and(|meta| meta.len() >= 4 * 1024 * 1024) {
                 return Box::new(std::io::sink());
             }
-            match std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
                 Ok(file) => Box::new(file),
                 Err(_) => Box::new(std::io::stderr()),
             }
@@ -367,9 +373,7 @@ fn init_tracing() {
             .with_writer(make_writer)
             .try_init();
     } else {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .try_init();
+        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
     }
 }
 
