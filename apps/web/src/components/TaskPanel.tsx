@@ -65,10 +65,13 @@ function stageLabel(stage: TaskStage) {
     queued: '排队中',
     downloading: '下载中',
     extracting_audio: '抽音频',
-    waiting_remote_asr: '等待远端 ASR',
-    uploading_audio: '上传音频',
-    remote_asr_queued: '远端已提交',
-    transcribing: '转写中',
+    // 兼容历史SQLite内部阶段名：uploading_audio 仍作为失败恢复检查点保留，
+    // 但 Windows 上 CapsWriter 只在本机回环接收音频，前端不再误称“远程上传”。
+    // 四个状态均属于同一项业务：ASR 转录；排队阶段仍保留对用户有用的区别。
+    waiting_remote_asr: '准备 ASR 转录',
+    uploading_audio: 'ASR 转录',
+    remote_asr_queued: 'ASR 排队',
+    transcribing: 'ASR 转录',
     retry_waiting: '等待自动重试',
     storing_artifacts: '写入产物',
     merging_course: '合并课程',
@@ -501,13 +504,11 @@ export function TaskPanel() {
     : []
 
   const transferPercent = normalizePercent(selectedTaskDetail?.task.progress_percent)
+  // 旧版 uploading_audio 的进度表示 M4A 在 HTTP 请求体内传递的字节数，
+  // 并不是模型的转录进度。Windows 回环传输通常很快，显示“上传进度/上传速率”
+  // 反而会误导。只在真正下载视频时展示 Range 传输进度；ASR 看上方状态即可。
   const shouldShowTransferPanel =
-    !!selectedTaskDetail &&
-    (selectedTaskDetail.task.stage === 'downloading' ||
-      selectedTaskDetail.task.stage === 'uploading_audio' ||
-      selectedTaskDetail.task.progress_percent != null ||
-      selectedTaskDetail.task.transferred_bytes != null ||
-      selectedTaskDetail.task.total_bytes != null)
+    !!selectedTaskDetail && selectedTaskDetail.task.stage === 'downloading'
 
   const handleTaskDownload = async (action: { key: string; href: string; filename: string }) => {
     setDownloadStates((current) => ({
@@ -750,7 +751,7 @@ export function TaskPanel() {
               {shouldShowTransferPanel ? (
                 <div className="transferCard">
                   <div className="transferCard__header">
-                    <strong>{selectedTaskDetail.task.stage === 'uploading_audio' ? '上传进度' : '下载进度'}</strong>
+                    <strong>下载进度</strong>
                     <span>{formatPercent(transferPercent)}</span>
                   </div>
                   <div className="transferBar">
