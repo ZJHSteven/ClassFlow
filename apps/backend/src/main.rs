@@ -10,7 +10,7 @@
 避免把逻辑写死在 `main` 导致集成测试很难启动完整应用。
 */
 
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
 use backend::{AppConfig, AppError, run_api_only, run_server, run_worker_once};
 
