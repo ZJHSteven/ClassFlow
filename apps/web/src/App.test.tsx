@@ -466,7 +466,7 @@ describe('App', () => {
     expect(setIntervalSpy).not.toHaveBeenCalledWith(expect.any(Function), 8000)
   })
 
-  it('课程库应该提供课程 ASR、清单与 Notes 下载按钮', async () => {
+  it('课程库应该提供唯一ASR、清单、Notes与课后摘要下载按钮', async () => {
     render(<App />)
 
     fireEvent.click(screen.getAllByRole('button', { name: '课程库' })[0])
@@ -475,6 +475,7 @@ describe('App', () => {
       expect(screen.getByRole('button', { name: '下载课程 ASR' })).toBeInTheDocument()
       expect(screen.getByRole('button', { name: '下载课程清单' })).toBeInTheDocument()
       expect(screen.getByRole('button', { name: '下载 Notes' })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: '下载课后摘要' })).toBeInTheDocument()
       expect(screen.queryByRole('button', { name: '下载 ASR' })).not.toBeInTheDocument()
       expect(screen.queryByRole('button', { name: '查看 ASR' })).not.toBeInTheDocument()
     }, { timeout: 3_000 })

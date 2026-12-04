@@ -380,9 +380,15 @@ pub fn build_course_prefix(task: &TaskRecord) -> String {
 pub fn build_segment_paths(task: &TaskRecord) -> (String, String) {
     let prefix = build_course_prefix(task);
     let file_stem = format!(
-        "{}-{}",
+        "{}-{}-{}",
         sanitize_path_part(&task.start_time),
-        sanitize_path_part(&task.end_time)
+        sanitize_path_part(&task.end_time),
+        // 早期只按起止时间命名，2026-05-29同课同时间有多条历史SmartClass/
+        // 本地Qwen实验分段，会写到同一路径，造成两条SQLite原文中有一条的
+        // segment.json被覆盖。路径必须包含真正的任务UUID才能全局唯一。
+        // 已入库的旧task仍以SQLite保存的原路径读取，不会受此修改影响；
+        // 新任务或以后重新转录的片段使用新UUID文件名。
+        sanitize_path_part(&task.id),
     );
     (
         format!("{prefix}/segments/{file_stem}.md"),
@@ -626,6 +632,23 @@ mod tests {
         sort_tasks_for_course(&mut tasks);
         assert_eq!(tasks[0].start_time, "08:00");
         assert_eq!(tasks[1].start_time, "10:00");
+    }
+
+    #[test]
+    fn same_time_segments_must_not_overwrite_each_others_json_or_markdown() {
+        let mut original = demo_task("15:30", "16:15", TaskStatus::Succeeded, Some("第一条ASR"));
+        let mut reprocessed = original.clone();
+        original.id = "11111111-1111-4111-8111-111111111111".into();
+        reprocessed.id = "22222222-2222-4222-8222-222222222222".into();
+        // 旧版只有起止时间，两个不同片段被强制写到同一文件。
+        // 现在即使时间、日期、课程和老师全部相同，也必须拥有互不覆盖的
+        // Markdown与JSON路径，从而保留多模型对照录播的真正原始内容。
+        let (first_md, first_json) = build_segment_paths(&original);
+        let (next_md, next_json) = build_segment_paths(&reprocessed);
+        assert_ne!(first_md, next_md);
+        assert_ne!(first_json, next_json);
+        assert!(first_md.ends_with("11111111-1111-4111-8111-111111111111.md"));
+        assert!(next_json.ends_with("22222222-2222-4222-8222-222222222222.json"));
     }
 
     #[test]

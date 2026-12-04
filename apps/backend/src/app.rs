@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use tokio::signal;
+use tokio::sync::Mutex;
 use tokio::sync::broadcast;
 use tower_http::{
     cors::{Any, CorsLayer},
@@ -51,6 +52,10 @@ pub struct AppState {
     pub smartclass_session: Option<Arc<SmartClassSessionManager>>,
     pub queue: TaskQueue,
     pub task_list_events: broadcast::Sender<()>,
+    /// 每个课堂进程内所有片段共用这一个 Mutex。
+    /// 下载和 ASR 可在几个 Tokio worker 中并行，但同一课堂的 manifest/合并稿
+    /// 必须按顺序重建，否则先写完的片段可能覆盖后写完片段的完整课稿。
+    pub course_artifact_lock: Arc<Mutex<()>>,
 }
 
 impl AppState {
@@ -155,9 +160,9 @@ pub async fn run_course_worker(mut config: AppConfig, course_key: &str) -> AppRe
     let hash = Sha256::digest(course_key.as_bytes());
     let filename = format!("classflow-course-{}.lock", hex::encode(&hash[..12]));
     let _lock = acquire_named_lock(&config.temp_root, &filename)?;
-    // 独立进程内只设一个片段执行线程，避免同时处理同一课程的多个分段时
-    // 相互覆盖合并稿；跨课程的并发由 Daemon 子进程数量统一控制。
-    config.task_worker_count = 1;
+    // 每门课一个独立进程；同一课最多三个片段同时下载/ASR，且不额外复制OS进程。
+    // manifest/合并稿由共享 Mutex 序列化，最终 Notes 仍按完整课堂生成一次。
+    config.task_worker_count = 3;
     let state = build_state_with_mode(config, true).await?;
     let recovered = state.repo.normalize_interrupted_course(course_key).await?;
     if recovered > 0 {
@@ -338,7 +343,9 @@ async fn build_state_with_mode(config: AppConfig, enable_workers: bool) -> AppRe
     tokio::fs::create_dir_all(&config.local_artifact_root).await?;
     tokio::fs::create_dir_all("./data").await?;
 
-    let repo = Repository::connect(&config.db_url).await?;
+    let repo = Repository::connect(&config.db_url)
+        .await?
+        .with_canonical_root(config.local_artifact_root.clone());
     let course_schedule =
         Arc::new(CourseSchedule::load_optional(&config.course_schedule_path).await?);
     if course_schedule.courses.is_empty() {
@@ -401,6 +408,7 @@ async fn build_state_with_mode(config: AppConfig, enable_workers: bool) -> AppRe
         smartclass_session,
         queue: placeholder_queue,
         task_list_events,
+        course_artifact_lock: Arc::new(Mutex::new(())),
     };
 
     let queue = if enable_workers {

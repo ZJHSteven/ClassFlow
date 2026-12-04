@@ -3,7 +3,8 @@ ClassFlow 轻量常驻调度器：Windows Task Scheduler 只负责托管一个 D
 
 本模块只保留 Tokio 定时器、少量课程键字符串及子进程句柄：
 1. Daemon 内部每十分钟执行轻量扫描，不为空扫描启动子进程；
-2. 每门课一个独立 OS Worker 进程，课程内的多片段按顺序处理；
+2. 每门课一个独立 OS Worker 进程，进程内三段45分钟录播可并行，
+   仅合并稿及成功状态写入串行；
 3. 最多同时处理 CLASSFLOW_TASK_WORKER_COUNT 门不同课程；
 4. 登录检查直接在 Daemon 内执行；只有数据库有笔记/通知待办才启动短寿命 Worker；
 5. 所有子进程结束时释放全部占用内存，常驻主程序不会常年保留重型对象。
@@ -28,6 +29,9 @@ enum ChildFinished {
     Scan(Result<(), String>),
     Auth(bool),
     Housekeeping(Result<ExitStatus, std::io::Error>),
+    RecorderHub(Result<ExitStatus, std::io::Error>),
+    RecorderHubAudio(Result<ExitStatus, std::io::Error>),
+    CanonicalMarkdown(Result<ExitStatus, std::io::Error>),
     Course(String, Result<ExitStatus, std::io::Error>),
 }
 
@@ -36,6 +40,64 @@ enum ChildFinished {
 async fn run_child(args: Vec<String>) -> Result<ExitStatus, std::io::Error> {
     let exe = std::env::current_exe()?;
     Command::new(exe).args(args).status().await
+}
+
+/// RecorderHub 的一次历史课堂导入是很短的外部事务，平时并不常驻 Python。
+/// 只在本地 SQLite 检查出尚未归档的完整课堂时启动，每次限量处理2堂。
+/// 正式脚本路径从受保护的配置读取，工作目录仍是生产目录。
+async fn run_recorderhub_backfill(
+    python_bin: String,
+    script: String,
+    database_path: String,
+) -> Result<ExitStatus, std::io::Error> {
+    Command::new(python_bin)
+        .args([
+            script.as_str(),
+            "--db",
+            database_path.as_str(),
+            "--limit",
+            "2",
+            "--apply",
+            "--include-partial",
+        ])
+        .status()
+        .await
+}
+
+/// 历史音轨强制对齐通过既有Gateway异步队列；每轮至多处理一个视频，
+/// 当前忙于普通课堂时脚本立即让路退出，绝不额外常驻一个GPU模型。
+async fn run_recorderhub_audio_backfill(
+    python_bin: String,
+    script: String,
+    working_directory: String,
+) -> Result<ExitStatus, std::io::Error> {
+    Command::new(python_bin)
+        .args([
+            script.as_str(),
+            "--root",
+            working_directory.as_str(),
+            "--apply",
+        ])
+        .status()
+        .await
+}
+
+/// Canonical Markdown独立子进程，完成已有ASR/Notes/summary内容落盘，
+/// 未生成Notes的课程绝不凭空创建；内容冲突时原子写脚本会拒绝覆盖。
+async fn run_canonical_export(
+    python_bin: String,
+    script: String,
+    working_directory: String,
+) -> Result<ExitStatus, std::io::Error> {
+    Command::new(python_bin)
+        .args([
+            script.as_str(),
+            "--root",
+            working_directory.as_str(),
+            "--apply",
+        ])
+        .status()
+        .await
 }
 
 async fn start_available_courses(
@@ -90,7 +152,7 @@ pub fn spawn_supervisor(state: AppState) {
         // 用户在 Windows 直连 Smart Class 后允许最高十节课并行处理。
         // Daemon 仅查询 SQLite 的 course_key，有几门真正的 pending 课程
         // 才启动几个短寿命 Worker，空闲时仍然是零个重型 Worker。
-        // 单个课程中的片段依旧串行，防止并发写入同一份合并课程 Markdown。
+        // 同课内部最多3片段并行；共享提交Mutex保证合并稿绝无多写竞态。
         let max_concurrent = configured_max_courses(config.task_worker_count);
         // 任务计划程序只拉起 Daemon；所有下述时间间隔完全属于本进程内部。
         let poll_secs = config.smartclass_poll_interval_secs.max(60);
@@ -98,12 +160,47 @@ pub fn spawn_supervisor(state: AppState) {
         poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut auth = tokio::time::interval(Duration::from_secs(3600));
         auth.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut archive_poll = tokio::time::interval(Duration::from_secs(1800));
+        archive_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // 每10分钟检查一次，而不是每次都执行GPU工作。
+        // 没有新音轨时只做SQLite EXISTS；正常课堂CapsWriter队列繁忙则
+        // Python子进程立即退出；一个历史对齐任务没结束不叠加第二份。
+        let mut audio_archive_poll = tokio::time::interval(Duration::from_secs(600));
+        audio_archive_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut canonical_poll = tokio::time::interval(Duration::from_secs(1800));
+        canonical_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let python_bin =
+            std::env::var("CLASSFLOW_PYTHON_BIN").unwrap_or_else(|_| "python".to_string());
+        let recorderhub_script = std::env::var("CLASSFLOW_RECORDERHUB_BACKFILL_SCRIPT")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        let recorderhub_audio_script = std::env::var("CLASSFLOW_RECORDERHUB_AUDIO_SCRIPT")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        let canonical_script = std::env::var("CLASSFLOW_CANONICAL_MARKDOWN_SCRIPT")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        let archive_working_directory = std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .to_string_lossy()
+            .to_string();
+        let sqlite_path = config
+            .db_url
+            .strip_prefix("sqlite://")
+            .unwrap_or(&config.db_url)
+            .split('?')
+            .next()
+            .unwrap_or("./data/classflow.db")
+            .to_string();
         let mut children = JoinSet::<ChildFinished>::new();
         let mut running_courses = HashSet::<String>::new();
         let mut cooldown = HashMap::<String, Instant>::new();
         let mut scanning = false;
         let mut housekeeping = false;
         let mut auth_running = false;
+        let mut recorderhub_running = false;
+        let mut recorderhub_audio_running = false;
+        let mut canonical_running = false;
 
         info!(
             "ClassFlow 内部调度器已启动：课程扫描{poll_secs}秒，认证检查60分钟，课程并行上限={max_concurrent}"
@@ -156,6 +253,66 @@ pub fn spawn_supervisor(state: AppState) {
                         });
                     }
                 }
+                _ = archive_poll.tick() => {
+                    if !recorderhub_running {
+                        if let Some(script) = recorderhub_script.clone() {
+                            match repo.has_unarchived_recorderhub_lecture().await {
+                                Ok(true) => {
+                                    recorderhub_running = true;
+                                    let db = sqlite_path.clone();
+                                    let python = python_bin.clone();
+                                    children.spawn(async move {
+                                        ChildFinished::RecorderHub(
+                                            run_recorderhub_backfill(python, script, db).await,
+                                        )
+                                    });
+                                }
+                                Ok(false) => {} // 无未归档课程，不创建任何子进程。
+                                Err(error) => warn!("RecorderHub 待归档检查失败: {error}"),
+                            }
+                        }
+                    }
+                }
+                _ = audio_archive_poll.tick() => {
+                    if !recorderhub_audio_running {
+                        if let Some(script) = recorderhub_audio_script.clone() {
+                            match repo.has_recorderhub_audio_backfill_work().await {
+                                Ok(true) => {
+                                    recorderhub_audio_running = true;
+                                    let cwd = archive_working_directory.clone();
+                                    let python = python_bin.clone();
+                                    children.spawn(async move {
+                                        ChildFinished::RecorderHubAudio(
+                                            run_recorderhub_audio_backfill(python, script, cwd).await,
+                                        )
+                                    });
+                                }
+                                Ok(false) => {} // 全部已有时间轴或者原始音频永久不可获取。
+                                Err(error) => warn!("历史音轨补齐队列检查失败: {error}"),
+                            }
+                        }
+                    }
+                }
+                _ = canonical_poll.tick() => {
+                    if !canonical_running {
+                        if let Some(script) = canonical_script.clone() {
+                            match repo.has_unmaterialized_canonical_markdown().await {
+                                Ok(true) => {
+                                    canonical_running = true;
+                                    let cwd = archive_working_directory.clone();
+                                    let python = python_bin.clone();
+                                    children.spawn(async move {
+                                        ChildFinished::CanonicalMarkdown(
+                                            run_canonical_export(python, script, cwd).await,
+                                        )
+                                    });
+                                }
+                                Ok(false) => {}
+                                Err(error) => warn!("Canonical Markdown待办检查失败: {error}"),
+                            }
+                        }
+                    }
+                }
                 result = children.join_next(), if !children.is_empty() => {
                     match result {
                         Some(Ok(ChildFinished::Scan(result))) => {
@@ -177,6 +334,18 @@ pub fn spawn_supervisor(state: AppState) {
                             if !authenticated {
                                 warn!("SmartClass 登录态检查未通过，后续扫描将持续重试并记录告警");
                             }
+                        }
+                        Some(Ok(ChildFinished::RecorderHub(exit))) => {
+                            recorderhub_running = false;
+                            log_child_exit("RecorderHub 历史原文导入", &exit);
+                        }
+                        Some(Ok(ChildFinished::RecorderHubAudio(exit))) => {
+                            recorderhub_audio_running = false;
+                            log_child_exit("RecordHub 历史音轨强制对齐", &exit);
+                        }
+                        Some(Ok(ChildFinished::CanonicalMarkdown(exit))) => {
+                            canonical_running = false;
+                            log_child_exit("Canonical三份Markdown落盘", &exit);
                         }
                         Some(Ok(ChildFinished::Course(key, exit))) => {
                             running_courses.remove(&key);

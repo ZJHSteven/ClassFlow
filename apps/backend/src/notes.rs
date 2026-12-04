@@ -21,11 +21,11 @@ use tracing::{info, warn};
 use crate::{
     app::AppState,
     course::{
-        LECTURE_MAX_GAP_MINUTES, LectureGroup, build_lecture_asr_markdown,
+        LECTURE_MAX_GAP_MINUTES, LectureGroup, build_course_paths, build_lecture_asr_markdown,
         group_tasks_into_lectures,
     },
     error::{AppError, AppResult},
-    models::{LectureNotesRecord, LectureNotesStatus},
+    models::{LectureNotesRecord, LectureNotesStatus, TaskStatus},
 };
 
 const SHANGHAI_OFFSET_SECS: i32 = 8 * 3600;
@@ -39,6 +39,43 @@ const SUMMARY_MAX_CHARS: usize = 2_000;
 /// 因此模板升级后，旧摘要可以真正追加一个新的 turn，而不会被旧 submission 误认领。
 pub const SUMMARY_PROMPT_VERSION: i64 = 2;
 const SUMMARY_PROMPT_PREFIX: &str = "【ClassFlow 摘要模板 v2】请基于你刚刚生成的整堂课堂笔记，再给出一份用于课后邮件快速查看的中文摘要。";
+
+/// 迁移兼容入口：完整课堂的ASR只持久存放在 merged/course.md 一份。
+///
+/// 旧SQLite没有压缩前，保持原来动态生成的Notes输入格式；对已通过
+/// Canonical校验清掉SQLite段正文的历史课堂，才从唯一merged/course.md读回。
+/// 这样今后发生新课插入、重新排序或手动恢复笔记时，GitHub发布和摘要
+/// 仍可从真实业务文件恢复，而不会要求在SQLite常年重复保留整份ASR原文。
+async fn full_asr_for_lecture(
+    state: &AppState,
+    lecture: &LectureGroup,
+) -> AppResult<Option<String>> {
+    if let Some(markdown) = build_lecture_asr_markdown(lecture) {
+        return Ok(Some(markdown));
+    }
+    if !lecture
+        .tasks
+        .iter()
+        .all(|task| task.status == TaskStatus::Succeeded)
+    {
+        // 某段录播仍等待转录或失败，不能冒充整堂课已完成。
+        return Ok(None);
+    }
+    let Some(first) = lecture.tasks.first() else {
+        return Ok(None);
+    };
+    let (_, merged) = build_course_paths(first);
+    let stored = state.artifact_store.get_bytes(&merged).await?;
+    let markdown = String::from_utf8(stored.bytes).map_err(|error| {
+        AppError::Internal(format!("Canonical ASR不是有效的UTF-8 Markdown: {error}"))
+    })?;
+    if markdown.trim().is_empty() {
+        return Err(AppError::Internal(
+            "Canonical ASR为空白，不能生成Notes".into(),
+        ));
+    }
+    Ok(Some(markdown))
+}
 
 /// 仅供历史已提交任务的兼容恢复使用。final 表示输出通道，不代表已经生成完毕。
 /// 真实生成中快照可能同时有 channel=final 和 status=in_progress。
@@ -139,7 +176,8 @@ pub async fn enqueue_lecture_notes(
         .repo
         .get_lecture_group(course_key, lecture_key)
         .await?;
-    let source_markdown = build_lecture_asr_markdown(&lecture)
+    let source_markdown = full_asr_for_lecture(state, &lecture)
+        .await?
         .ok_or_else(|| AppError::BadRequest("完整课堂 ASR 尚未齐备，不能生成 Notes".to_string()))?;
     let transcript_hash = sha256_text(&source_markdown);
     match state.repo.get_lecture_notes(lecture_key).await? {
@@ -187,7 +225,7 @@ async fn discover_ready_lectures(state: &AppState) -> AppResult<()> {
             if !lecture.transcript_ready() || !lecture_is_closed(state, &lecture, now) {
                 continue;
             }
-            let Some(source_markdown) = build_lecture_asr_markdown(&lecture) else {
+            let Some(source_markdown) = full_asr_for_lecture(state, &lecture).await? else {
                 continue;
             };
             state
@@ -665,7 +703,8 @@ async fn process_pending(state: &AppState, job: &LectureNotesRecord) -> AppResul
         .repo
         .get_lecture_group(&job.course_key, &job.lecture_key)
         .await?;
-    let source_markdown = build_lecture_asr_markdown(&lecture)
+    let source_markdown = full_asr_for_lecture(state, &lecture)
+        .await?
         .ok_or_else(|| AppError::BadRequest("Notes 提交时完整课堂 ASR 已不可用".to_string()))?;
     let client = bridge_client(state)?;
     let base = state.config.archive_bridge_base_url.trim_end_matches('/');
@@ -2277,7 +2316,8 @@ async fn process_publishing(state: &AppState, job: &LectureNotesRecord) -> AppRe
         .repo
         .get_lecture_group(&job.course_key, &job.lecture_key)
         .await?;
-    let asr = build_lecture_asr_markdown(&lecture)
+    let asr = full_asr_for_lecture(state, &lecture)
+        .await?
         .ok_or_else(|| AppError::Internal("发布 Notes 时完整课堂 ASR 不可用".to_string()))?;
     let course_dir = sanitize_path_component(&job.course_name, "课程");
     let audio_filename =

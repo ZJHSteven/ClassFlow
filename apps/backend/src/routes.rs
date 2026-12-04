@@ -27,7 +27,7 @@ use std::{convert::Infallible, time::Duration};
 
 use crate::{
     app::AppState,
-    course::build_lecture_asr_markdown,
+    course::{build_course_paths, build_lecture_asr_markdown},
     error::{AppError, AppResult},
     models::{CourseListQuery, IntakeBatchRequest, TaskListQuery, TaskStatus},
     notes::{enqueue_lecture_notes, reconcile_lecture_notes_now},
@@ -466,12 +466,36 @@ async fn get_lecture_artifact(
 
     match artifact_name.as_str() {
         "asr.md" => {
+            // 正常仍按旧API返回可阅读的完整课堂ASR格式；当SQLite已经完成
+            // 去重、不再保存逐段transcript_text时，则直接读取唯一实体
+            // merged/course.md。无论哪种，API都不会额外持久化一份ASR。
+            if lecture
+                .tasks
+                .iter()
+                .all(|task| task.status == TaskStatus::Succeeded)
+                && lecture
+                    .tasks
+                    .iter()
+                    .any(|task| task.transcript_text.is_none())
+                && let Some(first) = lecture.tasks.first()
+            {
+                let (_, merged) = build_course_paths(first);
+                if let Ok(stored) = state.artifact_store.get_bytes(&merged).await {
+                    return Ok((
+                        [(
+                            axum::http::header::CONTENT_TYPE,
+                            "text/markdown; charset=utf-8".to_string(),
+                        )],
+                        stored.bytes,
+                    ));
+                }
+            }
             let markdown = build_lecture_asr_markdown(&lecture)
                 .ok_or_else(|| AppError::NotFound("完整课堂 ASR 尚未齐备，不能导出".to_string()))?;
             Ok((
                 [(
                     axum::http::header::CONTENT_TYPE,
-                    "text/markdown; charset=utf-8",
+                    "text/markdown; charset=utf-8".to_string(),
                 )],
                 markdown.into_bytes(),
             ))
@@ -485,17 +509,56 @@ async fn get_lecture_artifact(
             let markdown = notes
                 .notes_markdown
                 .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| AppError::NotFound("Notes 尚未生成完成".to_string()))?;
+                .map(String::into_bytes);
+            let markdown = if let Some(markdown) = markdown {
+                markdown
+            } else if let Some(first) = lecture.tasks.first() {
+                let (_, merged) = build_course_paths(first);
+                let path = std::path::Path::new(&merged)
+                    .with_file_name("notes.md")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                state.artifact_store.get_bytes(&path).await?.bytes
+            } else {
+                return Err(AppError::NotFound("Notes 尚未生成完成".to_string()));
+            };
             Ok((
                 [(
                     axum::http::header::CONTENT_TYPE,
-                    "text/markdown; charset=utf-8",
+                    "text/markdown; charset=utf-8".to_string(),
                 )],
-                markdown.into_bytes(),
+                markdown,
+            ))
+        }
+        "summary.md" => {
+            let notes = state
+                .repo
+                .get_lecture_notes(&lecture_key)
+                .await?
+                .ok_or_else(|| AppError::NotFound("该课堂还没有摘要任务".into()))?;
+            let markdown =
+                if let Some(text) = notes.summary_markdown.filter(|x| !x.trim().is_empty()) {
+                    text.into_bytes()
+                } else if let Some(first) = lecture.tasks.first() {
+                    let (_, merged) = build_course_paths(first);
+                    let path = std::path::Path::new(&merged)
+                        .with_file_name("summary.md")
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    state.artifact_store.get_bytes(&path).await?.bytes
+                } else {
+                    return Err(AppError::NotFound("该课堂摘要尚未生成".into()));
+                };
+            Ok((
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    "text/markdown; charset=utf-8".to_string(),
+                )],
+                markdown,
             ))
         }
         _ => Err(AppError::BadRequest(
-            "lecture artifact_name 目前仅支持 asr.md / notes.md".to_string(),
+            "lecture artifact_name 目前支持 asr.md / notes.md / summary.md".to_string(),
         )),
     }
 }

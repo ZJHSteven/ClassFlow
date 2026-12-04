@@ -479,10 +479,38 @@ async fn process_task(state: AppState, task_id: &str) -> AppResult<()> {
         .await?;
     state.notify_task_list_changed();
 
-    if let Err(error) = sync_course_artifacts(state.clone(), &current_task).await {
+    // 此段互斥覆盖“重建合并稿 → 清理 → 标记该片段成功”的完整提交边界。
+    // 若只锁住重建，另外一个片段可能在本片段尚为 running 时重建汇总，
+    // 导致最新的 merged/course.md 因竞态遗漏已转写片段。
+    let _commit_guard = state.course_artifact_lock.lock().await;
+    if let Err(error) = sync_course_artifacts_unlocked(state.clone(), &current_task).await {
         state
             .repo
             .mark_task_failed(task_id, TaskStage::MergingCourse, &error.to_string())
+            .await?;
+        state.notify_task_list_changed();
+        return Err(error);
+    }
+
+    // 不能像旧N1模式那样在这里直接删掉唯一M4A：
+    // 先以NTFS硬链接保护原音轨、登记持久RecordHub待办，并校验SHA-256。
+    // RecordHub后台对齐、入库失败时仍可利用此音轨重试；不阻塞当前课堂Notes。
+    // 若此步骤失败，则保留jobs目录与音轨检查点，并明确标记本任务失败。
+    if let Err(error) = crate::recorderhub::preserve_audio_before_cleanup(
+        &state,
+        task_id,
+        &current_task.course_key,
+        &extracted_audio,
+    )
+    .await
+    {
+        state
+            .repo
+            .mark_task_failed(
+                task_id,
+                TaskStage::StoringArtifacts,
+                &format!("RecorderHub 音频持久归档检查点失败: {error}"),
+            )
             .await?;
         state.notify_task_list_changed();
         return Err(error);
@@ -1174,6 +1202,17 @@ pub async fn sync_course_artifacts(
     state: AppState,
     sample_task: &crate::models::TaskRecord,
 ) -> AppResult<()> {
+    let _merge_guard = state.course_artifact_lock.lock().await;
+    sync_course_artifacts_unlocked(state.clone(), sample_task).await
+}
+
+async fn sync_course_artifacts_unlocked(
+    state: AppState,
+    sample_task: &crate::models::TaskRecord,
+) -> AppResult<()> {
+    // 同一课堂的各个片段可以并行下载和转写，但不可同时修改同一个
+    // manifest.json 和 merged/course.md。锁只覆盖很短的索引/Markdown写入，
+    // 绝不锁住 FFmpeg 或 ASR 的长耗时步骤。
     let mut course_tasks = state
         .repo
         .list_tasks_by_course_key(&sample_task.course_key)

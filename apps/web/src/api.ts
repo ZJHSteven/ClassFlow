@@ -11,7 +11,7 @@
 import type { CourseDetail, CourseSummary, TaskDetail, TaskSummary } from './types'
 
 export type CourseArtifactName = 'course.md' | 'manifest.json'
-export type LectureArtifactName = 'asr.md' | 'notes.md'
+export type LectureArtifactName = 'asr.md' | 'notes.md' | 'summary.md'
 export type TaskArtifactName = 'segment.md' | 'segment.json' | 'events.json' | 'task.json'
 
 export interface PublicNoteFile {

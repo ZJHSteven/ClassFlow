@@ -34,6 +34,18 @@ const HELP: &str = r#"ClassFlow backend
                    空闲时不预创建 Worker；每节课的 aria2 Range 下载可独立并发
                    Windows本地CapsWriter回环提交不使用历史跨机音频上传限流
                    实际GPU转录吞吐由CapsWriter Gateway自身的工作队列决定
+                   单次课堂可在一个OS进程内并发转录最多3个45分钟片段，
+                   课程合并稿的写入与片段完成标记以Mutex原子边界串行提交
+                   如设置CLASSFLOW_RECORDERHUB_BACKFILL_SCRIPT：
+                     Daemon每30分钟按需导入最多2堂未归档课堂的原文
+                   如设置CLASSFLOW_RECORDERHUB_AUDIO_SCRIPT：
+                     Daemon每10分钟检查一次，每次最多启动1条历史音轨补齐进程，
+                     普通CapsWriter ASR工作繁忙时让路，不擅自伪造时间轴
+                   如设置CLASSFLOW_CANONICAL_MARKDOWN_SCRIPT：
+                     Daemon按需把完整课堂ASR及已生成Notes、摘要校验落盘，
+                     SQLite仅登记各MD文件路径及SHA256；不伪造未生成的Notes
+                   CLASSFLOW_PYTHON_BIN 指定这些临时脚本的Python解释器绝对路径，
+                   不依赖Windows Task Scheduler运行环境的PATH。
   --course-worker  指定课程独立子进程，参数是UTF-8课程键的十六进制编码
                    避免Windows进程参数中的中文课程名经PowerShell/代理时损坏
                    每门课程处理后退出；并行课程数量由Daemon内部控制

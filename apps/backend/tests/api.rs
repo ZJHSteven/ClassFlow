@@ -331,6 +331,7 @@ async fn build_test_state(
         smartclass_session: None,
         queue: detached_queue(),
         task_list_events: tokio::sync::broadcast::channel::<()>(64).0,
+        course_artifact_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
     state.queue = spawn_workers(state.clone(), 1);
     (state, temp, pipeline_counters)
@@ -507,6 +508,29 @@ async fn intake_should_create_task_and_artifacts() {
         })
     })
     .await;
+
+    // 整堂课堂成功后，旧版会清理临时音频；现在必须先把真正M4A保护到
+    // RecorderHub持久待办目录，再允许删除jobs/<task_id>。
+    // 仅仅在SQLite中写“归档成功”而文件不存在，不构成合格的归档检查点。
+    let pool = sqlx::SqlitePool::connect(&state.config.db_url)
+        .await
+        .expect("测试SQLite可读取");
+    let row: (String, String, String) = sqlx::query_as(
+        "SELECT audio_path, audio_sha256, status
+         FROM recorderhub_audio_queue WHERE task_id=?",
+    )
+    .bind(&task_id)
+    .fetch_one(&pool)
+    .await
+    .expect("音频持久待办已经提交");
+    let preserved = std::path::PathBuf::from(&row.0);
+    assert!(preserved.exists(), "录音必须在清理临时目录后仍可读取");
+    assert_eq!(row.1.len(), 64, "必须保留完整SHA-256校验");
+    assert_eq!(row.2, "pending", "不能在RecordHub未验收时虚报已归档");
+    assert!(
+        !state.config.temp_root.join("jobs").join(&task_id).exists(),
+        "成功后只能清理临时jobs，不可误删待归档音轨"
+    );
 
     let tasks = repo
         .list_tasks(&TaskListQuery {

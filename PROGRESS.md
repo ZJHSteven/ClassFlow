@@ -1,3 +1,21 @@
+# 2026-12-05 01:09｜ClassFlow自动归档、片段并发与存储去重进度
+
+- 生产仍是唯一的Windows ClassFlow-Daemon，N100已停止；15条N100 HTTP502/524传输失败通过官方API全部重新入队，8个课堂Worker并行，Gateway GPU仍串行执行；8条确实无视频的旧任务及2条旧阿里云无有效片段任务不重试。
+- RecorderHub已通过官方CLI真实收录146堂课的历史ASR正文：143堂全部分段成功、3堂旧残缺内容标记为不完整；另1条SmokeTest明确标记测试，不计正式课堂。记录保留日期、课程、老师、用途、备注、标签，未取得音频者明确无逐字时间轴；课表暂无可信教室字段，不虚构具体地点。
+- 旧版15条补跑正执行期间，临时工具capture-running-audio.py已运行：为audio.m4a在NTFS同卷建立硬链接，旧Worker清理任务缓存后仍有音轨供RecorderHub对齐。新Rust版直接在M4A清理前做硬链接/原子回退复制、SHA256验证并登记recorderhub_audio_queue，失败阻止丢弃原音轨。
+- 新版一个course_key仍只有一个OS进程，但进程内最多3段45分钟录像并行下载/ASR；课程合并稿及成功状态由共享Mutex串行提交。Daemon同时最多10个课程，HTTP Range每视频8路独立。
+- 后台recorderhub-audio-backfill.py每轮只补一个片段，优先消费已保护M4A，否则只对真实可用的SmartClass MP4取音轨；通过本机CapsWriter的forced时间轴产生真实SRT，使用RecorderHub import-srt及真实音频和时间轴检验结果。GPU忙则让路，旧视频404/410则保留无时间轴文本；Daemon每10分钟低开销检查一次。代码已写且做隔离测试，当前生产旧Worker仍在完成15条补跑，尚未热替换。
+- 现已把144堂完整ASR定位到唯一merged/course.md，导出71份notes.md和71份summary.md，保存路径及SHA索引。另一堂尚未完结课程暂不导出Notes。前端新增摘要下载，后端从Canonical磁盘文件恢复SQLite已清空的Notes/summary正文并验证哈希，适配未来重发邮件和GitHub重新发布。
+- SQLite去重先在隔离副本演练：在修复数据冲突后，71份Notes/摘要和360条已成功任务分段JSON逐项对应验证，可从SQLite清理约106.6MB重复字段，隔离库完整性OK；正式库仍保留正文，待新Release完整API验收后才删除。
+- 发现2026-05-29同一课程旧分段只用起止时间命名导致2条原始ASR JSON文件被重叠覆盖。已备份SQLite，再从尚完整的SQLite原始内容恢复两个UUID文件、Markdown、manifest和路径索引。修复后360条成功任务JSON和各自文件全部一致。新Rust文件路径永久带任务UUID消除同名覆盖。
+- 旧Cloudflare R2备份仍保留988对象，无运行时依赖；只有历史音频状态、三份Markdown、GitHub离线及Windows在线均独立校验后才能删除，绝不提前清桶。
+
+## 部署边界
+
+旧的生产课程仍在ASR队列，本轮新增后台归档和存储压缩代码暂时是经过回归的待部署版本。必须等数据库没有pending/running、Notes没有生成中且不再有CourseWorker，才备份和原子替换唯一Daemon，验证健康失败自动回滚。未验证新Release实际运行前不得声称全套功能已上线。
+
+---
+
 # 2026-12-04 22:50+｜本机CapsWriter、课堂合并、Forced Align、RecordHub核验
 
 - **最新部署验收**：本机ASR回环免旧上传限流+UI术语更改已部署。Rust 100库单测、2 CLI单测、11 API集成测试通过；Release 正式程序 `D:\App\ClassFlow\backend.exe` SHA256=`73399D614404EE4D4EA6309DA9CE770951F27B73EC64281533B7725C5DEB3944`，唯一 `ClassFlow-Daemon` 计划任务 Running、HTTP健康ok、工作集18.38MiB/私有6.59MiB。前端45测试+build+lint通过，Cloudflare Worker版本 `33c180f7-2fd8-4499-9f66-87ea16fb4d77` 已部署，公网JS与本地构建SHA256一致，检查“ASR 转录/ASR 排队”存在、“上传进度”不存在。GitHub main 已推到 `1b6c801`，CI排队执行。更改后尚未用10条真实课程进行满载压力测试。

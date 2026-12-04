@@ -30,6 +30,7 @@ pub mod network;
 pub mod notes;
 pub mod notifications;
 pub mod pipeline;
+pub mod recorderhub;
 pub mod repository;
 pub mod routes;
 pub mod schedule;

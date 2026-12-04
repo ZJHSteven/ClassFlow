@@ -343,6 +343,15 @@ export function CoursePanel() {
               primary: true,
             }
           : null,
+        selectedLecture?.notes_ready
+          ? {
+              key: `lecture:${selectedLecture.lecture_key}:summary.md`,
+              label: '下载课后摘要',
+              href: getLectureArtifactUrl(selectedCourseDetail.course_key, selectedLecture.lecture_key, 'summary.md'),
+              filename: `${selectedCourseDetail.date}-${selectedCourseDetail.course_name}-摘要.md`,
+              primary: false,
+            }
+          : null,
       ].filter(Boolean) as Array<{ key: string; label: string; href: string; filename: string; primary: boolean }>
     : []
 

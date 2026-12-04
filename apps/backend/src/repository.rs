@@ -79,6 +79,10 @@ pub struct ClassDeliverySnapshot {
 #[derive(Clone)]
 pub struct Repository {
     pool: SqlitePool,
+    /// Windows本地Canonical Markdown唯一正文所在目录；可选，以免SQLite内存
+    /// 单元测试强制依赖真实磁盘。加载时核对canonical_markdown_files的SHA256，
+    /// 避免把损坏的MD悄悄当成成功Notes或Summary发送邮件。
+    canonical_root: Option<std::path::PathBuf>,
 }
 
 const TASK_SELECT_COLUMNS: &str = r#"
@@ -128,9 +132,20 @@ impl Repository {
             .connect_with(connect_options)
             .await?;
 
-        let repo = Self { pool };
+        let repo = Self {
+            pool,
+            canonical_root: None,
+        };
         repo.init_schema().await?;
         Ok(repo)
+    }
+
+    /// 在Windows正式服务加载SQLite后，配置与Local ArtifactStore相同的根目录。
+    /// 只有一份Notes/摘要Markdown文件；SQLite长正文可以在确认发布与邮件
+    /// 状态后清空，但get_lecture_notes()仍保持API及Notes恢复兼容性。
+    pub fn with_canonical_root(mut self, path: std::path::PathBuf) -> Self {
+        self.canonical_root = Some(path);
+        self
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -274,6 +289,48 @@ impl Repository {
                 ON lecture_notes(status, updated_at);
             CREATE INDEX IF NOT EXISTS idx_lecture_notes_course
                 ON lecture_notes(semester, course_name, teacher_name, date, start_time);
+
+            -- RecorderHub 归档回执：不在 ClassFlow 复制音频或第二份 ASR 原文。
+            -- 每一次课堂只记录外部 recording_id 与文本哈希，使 CLI 中断后能继续，
+            -- 并能判定“历史文本已收录、时间轴仍待补齐”，而非虚报全部归档完成。
+            CREATE TABLE IF NOT EXISTS recorderhub_archives (
+                course_key TEXT PRIMARY KEY,
+                recorderhub_id INTEGER,
+                transcript_sha256 TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                audio_status TEXT NOT NULL DEFAULT 'awaiting_source',
+                error TEXT,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_recorderhub_archives_status
+                ON recorderhub_archives(status, audio_status);
+
+            -- 每段音轨只保存一个稳定的文件路径和哈希；不在SQLite存音频字节。
+            -- 归档程序确认RecorderHub已持久接管之前，禁止删除这个待归档文件。
+            CREATE TABLE IF NOT EXISTS recorderhub_audio_queue (
+                task_id TEXT PRIMARY KEY,
+                course_key TEXT NOT NULL,
+                audio_path TEXT NOT NULL,
+                audio_sha256 TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                recorderhub_recording_id INTEGER,
+                last_error TEXT,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_recorderhub_audio_queue_status
+                ON recorderhub_audio_queue(status, updated_at);
+
+            -- 正文在文件系统中只保存各一份，SQLite仅保留路径和SHA256。
+            -- 去掉正文副本前必须先通过API、邮件与GitHub发布的兼容性验收。
+            CREATE TABLE IF NOT EXISTS canonical_markdown_files (
+                course_key TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK(kind IN ('asr','notes','summary')),
+                artifact_path TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(course_key,kind)
+            );
             "#,
         )
         .execute(&self.pool)
@@ -631,6 +688,130 @@ impl Repository {
         .fetch_one(&self.pool)
         .await?;
         Ok(value != 0)
+    }
+
+    /// 只做轻量 EXISTS，不读取任何 ASR 长文本到常驻 Daemon 内存。
+    /// 一堂课的全部片段均成功且含原文，RecorderHub 尚未确认接收时才安排
+    /// 一次短寿命历史导入进程；不需要另建 Task Scheduler 定时任务。
+    pub async fn has_unarchived_recorderhub_lecture(&self) -> AppResult<bool> {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM tasks t
+                WHERE t.status='succeeded'
+                  AND t.transcript_text IS NOT NULL
+                  AND length(trim(t.transcript_text))>0
+                  AND NOT EXISTS (
+                    SELECT 1 FROM tasks other
+                    WHERE other.course_key=t.course_key
+                      AND (other.status!='succeeded'
+                        OR other.transcript_text IS NULL
+                        OR length(trim(other.transcript_text))=0)
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM recorderhub_archives archive
+                    WHERE archive.course_key=t.course_key AND archive.status='imported'
+                  )
+                LIMIT 1
+             )",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(exists != 0)
+    }
+
+    /// 只有M4A已经硬链接/安全复制到持久待办目录时才能登记此状态。
+    /// 重跑同一task的相同音轨幂等；新内容哈希时重新排入归档，不假装旧音频已成功。
+    pub async fn enqueue_recorderhub_audio(
+        &self,
+        task_id: &str,
+        course_key: &str,
+        audio_path: &str,
+        sha256: &str,
+    ) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO recorderhub_audio_queue
+             (task_id, course_key, audio_path, audio_sha256, status, updated_at)
+             VALUES (?, ?, ?, ?, 'pending', ?)
+             ON CONFLICT(task_id) DO UPDATE SET
+               course_key=excluded.course_key,
+               audio_path=excluded.audio_path,
+               status=CASE WHEN recorderhub_audio_queue.audio_sha256=excluded.audio_sha256
+                                AND recorderhub_audio_queue.status='imported'
+                           THEN 'imported' ELSE 'pending' END,
+               audio_sha256=excluded.audio_sha256,
+               last_error=NULL,
+               updated_at=excluded.updated_at",
+        )
+        .bind(task_id)
+        .bind(course_key)
+        .bind(audio_path)
+        .bind(sha256)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 与普通课程转录队列相互独立的历史时间轴补齐队列。
+    /// Daemon只查询是否有事可做，真实下载、FFmpeg和Forced Alignment
+    /// 全部由按需启动的独立进程处理，且CapsWriter忙时主动让路。
+    pub async fn has_recorderhub_audio_backfill_work(&self) -> AppResult<bool> {
+        let retry_before = (Utc::now() - chrono::Duration::hours(6)).to_rfc3339();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM tasks t
+                JOIN recorderhub_archives a
+                  ON a.course_key=t.course_key AND a.status='imported'
+                LEFT JOIN recorderhub_audio_queue q ON q.task_id=t.id
+                WHERE t.status='succeeded'
+                  AND length(trim(coalesce(t.transcript_text,'')))>0
+                  AND (q.task_id IS NULL OR q.status='pending'
+                    OR (q.status='retry_waiting' AND q.attempt_count<3
+                        AND q.updated_at<=?))
+                LIMIT 1
+             )",
+        )
+        .bind(retry_before)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count != 0)
+    }
+
+    /// 常驻Daemon只问有没有缺失的正式Markdown，不读取笔记长正文。
+    /// 数据文件构建由短寿命Python进程负责，结束即释放内存，磁盘上的
+    /// Canonical路径与SHA256仍记录在同一个ClassFlow SQLite中。
+    pub async fn has_unmaterialized_canonical_markdown(&self) -> AppResult<bool> {
+        let missing: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(
+               SELECT 1 FROM tasks t
+               WHERE t.status='succeeded'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM tasks other
+                   WHERE other.course_key=t.course_key AND other.status!='succeeded')
+                 AND (
+                   NOT EXISTS (
+                     SELECT 1 FROM canonical_markdown_files i
+                     WHERE i.course_key=t.course_key AND i.kind='asr'
+                   )
+                   OR EXISTS(
+                     SELECT 1 FROM lecture_notes n
+                     WHERE n.course_key=t.course_key AND n.status='succeeded'
+                       AND n.notes_markdown IS NOT NULL
+                       AND n.summary_markdown IS NOT NULL
+                       AND (
+                         NOT EXISTS(SELECT 1 FROM canonical_markdown_files i
+                           WHERE i.course_key=t.course_key AND i.kind='notes')
+                         OR NOT EXISTS(SELECT 1 FROM canonical_markdown_files i
+                           WHERE i.course_key=t.course_key AND i.kind='summary')
+                       )
+                   )
+                 )
+               LIMIT 1
+            )",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(missing != 0)
     }
 
     /// 当前唯一 iPhone 的订阅，由受 Bearer 保护的 Cloudflare Worker 路由操作。
@@ -1716,7 +1897,75 @@ impl Repository {
             .bind(lecture_key)
             .fetch_optional(&self.pool)
             .await?;
-        row.as_ref().map(map_lecture_notes_row).transpose()
+        let mut job = match row.as_ref().map(map_lecture_notes_row).transpose()? {
+            Some(job) => job,
+            None => return Ok(None),
+        };
+        // 历史兼容：生成中/待发的Notes正文仍暂存在SQLite；
+        // 一旦确认成功且已完整导出，就从3份MD唯一正文恢复API对象。
+        if matches!(
+            job.status,
+            LectureNotesStatus::Succeeded | LectureNotesStatus::Publishing
+        ) {
+            if job.notes_markdown.is_none() {
+                job.notes_markdown = self
+                    .load_canonical_lecture_text(&job.course_key, "notes")
+                    .await?;
+            }
+            if job.summary_markdown.is_none() {
+                job.summary_markdown = self
+                    .load_canonical_lecture_text(&job.course_key, "summary")
+                    .await?;
+            }
+        }
+        Ok(Some(job))
+    }
+
+    /// 仅受已登记SHA256的索引信任，不盲目信任数据库中的任意相对路径。
+    /// 允许旧版SQL为空，只有配置了Windows Local存储时才从文件恢复正文。
+    async fn load_canonical_lecture_text(
+        &self,
+        course_key: &str,
+        kind: &str,
+    ) -> AppResult<Option<String>> {
+        let Some(root) = self.canonical_root.as_ref() else {
+            return Ok(None);
+        };
+        let row = sqlx::query(
+            "SELECT artifact_path, sha256 FROM canonical_markdown_files
+             WHERE course_key=? AND kind=?",
+        )
+        .bind(course_key)
+        .bind(kind)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let relative = row.get::<String, _>("artifact_path");
+        let expected_sha = row.get::<String, _>("sha256");
+        // 用components()确保“..”、磁盘绝对路径或Windows盘符不能逃逸ArtifactsRoot。
+        let relative_path = std::path::Path::new(&relative);
+        if !relative_path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+        {
+            return Err(AppError::Config(
+                "Canonical路径不能包含绝对路径、..或盘符".into(),
+            ));
+        }
+        let full = root.join(relative_path);
+        let bytes = tokio::fs::read(&full).await?;
+        use sha2::{Digest, Sha256};
+        if hex::encode(Sha256::digest(&bytes)) != expected_sha {
+            return Err(AppError::Io(format!(
+                "Canonical Markdown SHA256不匹配: {}",
+                full.display()
+            )));
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|error| AppError::Io(format!("Canonical Markdown不是有效UTF-8: {error}")))?;
+        Ok(Some(text))
     }
 
     pub async fn list_lecture_note_titles_for_course(
@@ -1866,7 +2115,26 @@ impl Repository {
         .bind(limit.max(1))
         .fetch_all(&self.pool)
         .await?;
-        rows.iter().map(map_lecture_notes_row).collect()
+        let mut jobs = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut job = map_lecture_notes_row(row)?;
+            if job.status == LectureNotesStatus::Publishing {
+                // 历史Notes已成功发布、SQLite大正文已压缩，但后续新课堂插入
+                // 导致课内序号变化时，旧Notes需要重新发布，必须从唯一MD恢复。
+                if job.notes_markdown.is_none() {
+                    job.notes_markdown = self
+                        .load_canonical_lecture_text(&job.course_key, "notes")
+                        .await?;
+                }
+                if job.summary_markdown.is_none() {
+                    job.summary_markdown = self
+                        .load_canonical_lecture_text(&job.course_key, "summary")
+                        .await?;
+                }
+            }
+            jobs.push(job);
+        }
+        Ok(jobs)
     }
 
     /// 取下一条需要补第三轮摘要的历史成功 Notes。
@@ -1889,14 +2157,24 @@ impl Repository {
               AND date >= ?
               AND conversation_id IS NOT NULL
               AND trim(conversation_id) <> ''
-              AND notes_markdown IS NOT NULL
-              AND trim(notes_markdown) <> ''
+              AND (
+                (notes_markdown IS NOT NULL AND trim(notes_markdown) <> '')
+                OR EXISTS (
+                  SELECT 1 FROM canonical_markdown_files n
+                  WHERE n.course_key=lecture_notes.course_key AND n.kind='notes'
+                )
+              )
               AND notes_title IS NOT NULL
               AND trim(notes_title) <> ''
               AND (
                 COALESCE(summary_prompt_version, 0) < ?
-                OR summary_markdown IS NULL
-                OR trim(summary_markdown) = ''
+                OR (
+                  (summary_markdown IS NULL OR trim(summary_markdown) = '')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM canonical_markdown_files s
+                    WHERE s.course_key=lecture_notes.course_key AND s.kind='summary'
+                  )
+                )
               )
               AND NOT (
                 COALESCE(recovery_kind, '') = 'summary_backfill_manual_review'
@@ -1911,6 +2189,10 @@ impl Repository {
                 WHEN COALESCE(summary_prompt_version, 0) = ?
                   AND summary_requested_at IS NOT NULL
                   AND (summary_markdown IS NULL OR trim(summary_markdown) = '')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM canonical_markdown_files s
+                    WHERE s.course_key=lecture_notes.course_key AND s.kind='summary'
+                  )
                 THEN 0
                 ELSE 1
               END,
@@ -1928,7 +2210,12 @@ impl Repository {
         .bind(required_summary_version)
         .fetch_optional(&self.pool)
         .await?;
-        row.as_ref().map(map_lecture_notes_row).transpose()
+        if let Some(row) = row {
+            let key: String = row.get("lecture_key");
+            self.get_lecture_notes(&key).await
+        } else {
+            Ok(None)
+        }
     }
 
     pub async fn mark_lecture_notes_pending_error(
@@ -2834,6 +3121,68 @@ mod tests {
         Repository::connect("sqlite::memory:")
             .await
             .expect("内存数据库应该创建成功")
+    }
+
+    #[tokio::test]
+    async fn canonical_notes_survive_sqlite_body_compaction_and_verify_sha256() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().expect("独立文件沙盒");
+        let root = dir.path().join("artifacts");
+        tokio::fs::create_dir_all(root.join("semester/course/day/merged"))
+            .await
+            .expect("建立Markdown目录");
+        let repo = repo().await.with_canonical_root(root.clone());
+        let notes = "# 测试课堂笔记\n手写和ASR汇总";
+        let summary = "# 课后摘要\n考试重点";
+        let p1 = "semester/course/day/merged/notes.md";
+        let p2 = "semester/course/day/merged/summary.md";
+        tokio::fs::write(root.join(p1), notes)
+            .await
+            .expect("Notes入库");
+        tokio::fs::write(root.join(p2), summary)
+            .await
+            .expect("摘要入库");
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO lecture_notes
+             (lecture_key,course_key,semester,course_name,teacher_name,date,
+              start_time,end_time,sequence_no,status,transcript_sha256,
+              created_at,updated_at,notes_markdown,summary_markdown)
+             VALUES('lecture1','course1','semester','课程','教师','2026-12-04',
+                    '08:00','10:45',1,'succeeded','asr-sha',?,?,NULL,NULL)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(&repo.pool)
+        .await
+        .expect("创建只有索引无正文的成功Notes");
+        for (kind, path, body) in [("notes", p1, notes), ("summary", p2, summary)] {
+            sqlx::query(
+                "INSERT INTO canonical_markdown_files(course_key,kind,artifact_path,sha256)
+                 VALUES('course1',?,?,?)",
+            )
+            .bind(kind)
+            .bind(path)
+            .bind(hex::encode(Sha256::digest(body.as_bytes())))
+            .execute(&repo.pool)
+            .await
+            .expect("登记真实文件哈希");
+        }
+        let restored = repo
+            .get_lecture_notes("lecture1")
+            .await
+            .expect("API仍可恢复Notes")
+            .expect("笔记存在");
+        assert_eq!(restored.notes_markdown.as_deref(), Some(notes));
+        assert_eq!(restored.summary_markdown.as_deref(), Some(summary));
+
+        tokio::fs::write(root.join(p2), "损坏的摘要")
+            .await
+            .expect("模拟文件损坏");
+        assert!(
+            repo.get_lecture_notes("lecture1").await.is_err(),
+            "文件哈希不匹配必须报错，绝不能静默发送损坏的课后摘要"
+        );
     }
 
     #[tokio::test]
