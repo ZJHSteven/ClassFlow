@@ -209,6 +209,23 @@ fn acquire_worker_lock(temp_root: &std::path::Path) -> AppResult<std::fs::File> 
     Ok(file)
 }
 
+#[cfg(test)]
+mod standalone_worker_tests {
+    use super::acquire_worker_lock;
+
+    #[test]
+    fn os_lock_rejects_second_worker_and_recovers_after_first_exits() {
+        let directory = tempfile::tempdir().expect("临时目录");
+        let first = acquire_worker_lock(directory.path()).expect("首次锁定");
+        assert!(
+            acquire_worker_lock(directory.path()).is_err(),
+            "同一份数据根目录不得允许两个 Worker 并发处理任务"
+        );
+        drop(first);
+        let _again = acquire_worker_lock(directory.path()).expect("释放句柄后可重新获取锁");
+    }
+}
+
 pub fn build_app(state: AppState) -> Router {
     build_router(state).layer(TraceLayer::new_for_http()).layer(
         CorsLayer::new()
