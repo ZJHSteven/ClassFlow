@@ -1,11 +1,10 @@
 /*!
 该模块负责“产物存取”。
 
-当前实现提供三种后端：
+当前实现提供两种后端，均不需要 AWS S3 SDK：
 
-1. `LocalArtifactStore`：开发与测试使用，直接把文件写到本地目录。
-2. `R2ArtifactStore`：部署时使用 Cloudflare R2（通过 S3 兼容 API）。
-3. `WorkerArtifactStore`：后端不直连对象存储，而是通过 Cloudflare Worker 私有接口写入 Worker 绑定的 R2。
+1. `LocalArtifactStore`：Windows 正式数据主源，直接把文件写到受限本地目录。
+2. `WorkerArtifactStore`：旧 N100 的过渡兼容接口，切换完成后再移除。
 
 这样分层之后：
 
@@ -20,10 +19,8 @@ use std::{
 };
 
 use async_trait::async_trait;
-use aws_credential_types::Credentials;
-use aws_sdk_s3::{Client as S3Client, primitives::ByteStream};
 use reqwest::{Client as HttpClient, Url, redirect::Policy};
-use tokio::{fs, io::AsyncWriteExt, sync::Semaphore};
+use tokio::{fs, io::AsyncWriteExt};
 use tracing::warn;
 
 use crate::{
@@ -45,7 +42,9 @@ pub async fn build_artifact_store(config: &AppConfig) -> AppResult<Arc<dyn Artif
         ArtifactStoreMode::Local => Ok(Arc::new(LocalArtifactStore {
             root: config.local_artifact_root.clone(),
         })),
-        ArtifactStoreMode::R2 => Ok(Arc::new(R2ArtifactStore::new(config).await?)),
+        ArtifactStoreMode::R2 => Err(AppError::Config(
+            "直接 S3/R2 模式已退役；Windows 请使用 local，旧N100暂用worker".into(),
+        )),
         ArtifactStoreMode::Worker => Ok(Arc::new(WorkerArtifactStore::new(config)?)),
     }
 }
@@ -241,128 +240,8 @@ impl ArtifactStore for LocalArtifactStore {
     }
 }
 
-pub struct R2ArtifactStore {
-    client: S3Client,
-    bucket: String,
-    semaphore: Arc<Semaphore>,
-}
-
-impl R2ArtifactStore {
-    pub async fn new(config: &AppConfig) -> AppResult<Self> {
-        if config.r2_bucket.is_empty()
-            || config.r2_endpoint.is_empty()
-            || config.r2_access_key_id.is_empty()
-            || config.r2_secret_access_key.is_empty()
-        {
-            return Err(AppError::Config(
-                "启用 R2 模式时，必须配置 CLASSFLOW_R2_BUCKET / ENDPOINT / ACCESS_KEY_ID / SECRET_ACCESS_KEY"
-                    .to_string(),
-            ));
-        }
-
-        let credentials = Credentials::new(
-            config.r2_access_key_id.clone(),
-            config.r2_secret_access_key.clone(),
-            None,
-            None,
-            "classflow",
-        );
-
-        let shared_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .region(aws_config::Region::new(config.r2_region.clone()))
-            .credentials_provider(credentials)
-            .load()
-            .await;
-
-        let client = S3Client::from_conf(
-            aws_sdk_s3::config::Builder::from(&shared_config)
-                .endpoint_url(config.r2_endpoint.clone())
-                .build(),
-        );
-
-        Ok(Self {
-            client,
-            bucket: config.r2_bucket.clone(),
-            semaphore: Arc::new(Semaphore::new(config.r2_concurrency.max(1))),
-        })
-    }
-}
-
-#[async_trait]
-impl ArtifactStore for R2ArtifactStore {
-    async fn put_bytes(&self, path: &str, content_type: &str, bytes: Vec<u8>) -> AppResult<()> {
-        let _permit = self
-            .semaphore
-            .acquire()
-            .await
-            .map_err(|error| AppError::Internal(format!("R2 信号量获取失败: {error}")))?;
-
-        self.client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(path)
-            .content_type(content_type)
-            .body(ByteStream::from(bytes))
-            .send()
-            .await
-            .map_err(|error| AppError::External(format!("R2 上传失败: {error}")))?;
-
-        Ok(())
-    }
-
-    async fn get_bytes(&self, path: &str) -> AppResult<StoredObject> {
-        let _permit = self
-            .semaphore
-            .acquire()
-            .await
-            .map_err(|error| AppError::Internal(format!("R2 信号量获取失败: {error}")))?;
-
-        let output = self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(path)
-            .send()
-            .await
-            .map_err(|error| AppError::NotFound(format!("R2 产物不存在或读取失败: {error}")))?;
-
-        let content_type = output
-            .content_type()
-            .unwrap_or("application/octet-stream")
-            .to_string();
-        let bytes = output
-            .body
-            .collect()
-            .await
-            .map_err(|error| AppError::External(format!("R2 响应读取失败: {error}")))?
-            .into_bytes()
-            .to_vec();
-
-        Ok(StoredObject {
-            content_type,
-            bytes,
-        })
-    }
-
-    async fn delete(&self, path: &str) -> AppResult<()> {
-        let _permit = self
-            .semaphore
-            .acquire()
-            .await
-            .map_err(|error| AppError::Internal(format!("R2 信号量获取失败: {error}")))?;
-
-        self.client
-            .delete_object()
-            .bucket(&self.bucket)
-            .key(path)
-            .send()
-            .await
-            .map_err(|error| AppError::External(format!("R2 删除失败: {error}")))?;
-
-        Ok(())
-    }
-}
-
+// 已退役：直接 AWS S3/R2 后端及其所有 SDK 依赖。
+// WorkerArtifactStore 是旧校园N100在切换窗口内的兼容路径。
 pub struct WorkerArtifactStore {
     client: HttpClient,
     base_url: Url,

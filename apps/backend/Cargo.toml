@@ -6,9 +6,6 @@ edition = "2024"
 [dependencies]
 async-trait = "0.1.89"
 aes = "0.8.4"
-aws-config = "1.8.11"
-aws-credential-types = "1.2.9"
-aws-sdk-s3 = "1.112.0"
 axum = { version = "0.8.6", features = ["macros"] }
 bytes = "1.10.1"
 base64 = "0.22.1"
