@@ -1,3 +1,21 @@
+# 2026-12-05 03:06｜异常中断恢复后的正式上线验收
+
+- 通过 `devspace-audit recover`（同一聊天的完整15页审计），确认中断前最后一个动作为修复Windows安全切换器的CLI帮助校验，之前的三次尝试均未改变正式backend.exe。恢复时生产唯一Daemon仍为旧二进制，正常运行；历史15条跨机502/524上传失败都已成功重试。
+- 验证新版 `activate-release-when-idle.ps1` PowerShell语法、`-CheckOnly`、Python八项测试后，Git提交 `5202eed`；修复脚本改为核对本地Release CLI --help包含相关环境变量，避免旧 `-notmatch` 判断误报。于03:02在完全空闲窗口、预先SQLite备份条件下完成唯一Daemon切换：`IDLE_UPGRADE_SUCCESS`、HTTP健康ok；正式 `D:\App\ClassFlow\backend.exe` SHA256为 `DB51957161117573F7DA8A3E66450D3E64FF1038F19C7A507D84B895EFE53AD5`，Windows计划任务仍只有一个ClassFlow-Daemon，PID71828，工作集约17.7MiB。
+- 生产365个任务成功，原HTTP502/524迁移故障全部消除；80个Notes全为succeeded。余10个failed均为历史永久404的8段和旧阿里云无有效片段的2段，明确不误判为迁移失败。
+- RecorderHub完整文本已收录152堂、部分原文3堂；使用已有本机CapsWriter forced timestamps并经RecorderHub真实落盘核验后，已成功恢复至少2段音轨时间轴。第一条recording_id784、keep_audio=1、音频可读、781条带实际时间戳的utterances。其余约340片段仍是低优先级慢回填，不可声称全部完成；剩余原M4A保留在 `production/data/recorderhub-pending` 中，独立跨进程锁阻止重复对齐。
+- Canonical Markdown索引152份完整课堂ASR、79份notes.md和79份summary.md（另一堂有历史缺片段，不能虚构完整ASR）。在Rust新版正式上线后，生产数据库先全量SQLite一致性备份 `classflow-before-production-compact-20261205-0304.db`，再逐条SHA校验79Notes+79摘要+365段ASR JSON后清空重复SQLite正文108,006,013字节。生产受保护API的asr/notes/summary全部HTTP200且与Markdown字节一致；`VACUUM`让数据库从130,031,616字节降为20,860,928字节，实际回收109,170,688字节，quick_check=ok。1条不完整课堂Notes保留原SQLite正文。
+- Cloudflare Worker `classflow-web`新增“下载课后摘要”功能，前端45 tests/build/lint与wrangler --dry-run通过，正式已部署版本 `a2a0aee0-7c23-4f58-b14a-74b03202b91f`。用户自定义域名被Cloudflare Access保护，未登录的公网HTTP返回登录页，不能据此得出资源未部署。
+- R2原旧桶988对象**仍保留为最后回滚保障**，目前不应提前清桶：历史音频还有大批片段待恢复，部分课程缺原素材；本地旧segment/manifest也仍保留等待完全确认新的三份MD和RecordHub/离线阅读消费能力。
+
+## 实际尚需完成
+
+1. 由目前已经上线的ClassFlow Daemon继续运行低优先级历史音频对齐，持续核查RecorderHub导入的utterances和真实音频SHA，并对永久404明确标注无音频，不造时间轴。
+2. 验证GitHub课堂离线回退、Cloudflare Access授权后的线上前端、旧R2所有备份条目的本地对应；待真正全量验收后方可移除旧segment/manifest重复产物及清空R2桶。
+3. 同课内三片段并发代码已经部署并通过自动化测试；由于当前没有新的三段同堂待跑，仍需等待自然出现的三段课堂，才能观察真实满载效果，不能把单元测试冒充十门真实压力测试。
+
+---
+
 # 2026-12-05 01:09｜ClassFlow自动归档、片段并发与存储去重进度
 
 - 生产仍是唯一的Windows ClassFlow-Daemon，N100已停止；15条N100 HTTP502/524传输失败通过官方API全部重新入队，8个课堂Worker并行，Gateway GPU仍串行执行；8条确实无视频的旧任务及2条旧阿里云无有效片段任务不重试。
