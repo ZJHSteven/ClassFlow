@@ -1,0 +1,49 @@
+name: ClassFlow CI
+
+# 正式部署前，至少让每次提交都能在干净机器上复现 Rust/前端编译与回归测试。
+# CI 没有生产凭据，也不连接 Smart Class、CapsWriter 或用户数据库。
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Rust tests
+        run: cargo test --workspace --locked --all-targets --jobs 2
+      - name: CLI help
+        run: cargo run -p backend --locked --bin backend -- --help
+
+  web:
+    name: Web PWA / Cloudflare Worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm ci
+      - name: Unit tests
+        run: npm run test
+      - name: TypeScript and Vite build
+        run: npm run build
+      - name: ESLint
+        run: npm run lint
