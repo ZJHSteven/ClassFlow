@@ -23,14 +23,15 @@ const HELP: &str = r#"ClassFlow backend
 
 用法：
   backend.exe [--daemon|--api|--combined]
-  backend.exe --course-worker "<course_key>"
+  backend.exe --course-worker <course_key_utf8_hex>
   backend.exe [--scan-once|--housekeeping-once|--auth-check]
   backend.exe --help
 
 模式：
   --daemon         正式推荐模式：轻量HTTP API+内部10分钟调度（默认）
                    Windows任务计划程序只托管这一项进程；发生故障时重新拉起
-  --course-worker  指定课程独立子进程，自动取得课程OS文件锁并恢复该课任务
+  --course-worker  指定课程独立子进程，参数是UTF-8课程键的十六进制编码
+                   避免Windows进程参数中的中文课程名经PowerShell/代理时损坏
                    每门课程处理后退出；并行课程数量由Daemon内部控制
   --scan-once      独立短寿命扫描进程；由Daemon内部调度，不注册计划任务
   --housekeeping-once  独立处理Notes、课表、摘要邮件和Push并退出
@@ -173,11 +174,20 @@ fn main() -> Result<(), AppError> {
         .build()
         .map_err(|error| AppError::Internal(format!("Tokio Runtime 初始化失败: {error}")))?;
     let course_key = if mode == "course" {
-        Some(args[1].clone())
+        Some(decode_course_key_arg(&args[1])?)
     } else {
         None
     };
     runtime.block_on(async_main(mode, course_key.as_deref()))
+}
+
+fn decode_course_key_arg(encoded: &str) -> Result<String, AppError> {
+    if encoded.len() > 4096 || encoded.is_empty() {
+        return Err(AppError::BadRequest("课程键长度不合法".into()));
+    }
+    let bytes = hex::decode(encoded)
+        .map_err(|_| AppError::BadRequest("课程键必须是UTF-8的十六进制编码".into()))?;
+    String::from_utf8(bytes).map_err(|_| AppError::BadRequest("课程键包含无效UTF-8".into()))
 }
 
 async fn async_main(mode: &str, course_key: Option<&str>) -> Result<(), AppError> {
@@ -212,6 +222,15 @@ async fn async_main(mode: &str, course_key: Option<&str>) -> Result<(), AppError
 #[cfg(test)]
 mod bootstrap_tests {
     use super::*;
+
+    #[test]
+    fn windows_course_argument_round_trips_chinese_without_shell_encoding() {
+        let key = "2026-2027-1|2026-12-04|神经系统|杨凤蕊";
+        let encoded = hex::encode(key.as_bytes());
+        assert!(encoded.is_ascii());
+        assert_eq!(decode_course_key_arg(&encoded).unwrap(), key);
+        assert!(decode_course_key_arg("课程名").is_err());
+    }
 
     #[test]
     fn windows_config_overrides_linux_without_interpreting_shell_text() {

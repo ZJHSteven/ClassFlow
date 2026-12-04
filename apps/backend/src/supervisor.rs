@@ -70,7 +70,12 @@ async fn start_available_courses(
         children.spawn(async move {
             ChildFinished::Course(
                 child_key.clone(),
-                run_child(vec!["--course-worker".into(), child_key]).await,
+                // CLI 参数只传 ASCII hex，避免 Windows 命令行编码导致课程键失真。
+                run_child(vec![
+                    "--course-worker".into(),
+                    hex::encode(child_key.as_bytes()),
+                ])
+                .await,
             )
         });
         info!("启动独立课程 Worker: course_key={key}");
@@ -205,5 +210,24 @@ fn log_child_exit(label: &str, status: &Result<ExitStatus, std::io::Error>) {
         Ok(exit) if exit.success() => info!("{label} 子进程完成，内存已释放"),
         Ok(exit) => warn!("{label} 子进程异常退出: {exit}；由 SQLite 检查点在下轮恢复"),
         Err(error) => warn!("{label} 子进程启动失败: {error}；Daemon 保持运行并下轮重试"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn empty_course_queue_never_spawns_heavy_worker() {
+        let repo = Repository::connect("sqlite::memory:")
+            .await
+            .expect("SQLite");
+        let mut running = HashSet::new();
+        let mut cooldown = HashMap::new();
+        let mut children = JoinSet::new();
+        start_available_courses(&repo, &mut running, &mut cooldown, &mut children, 3).await;
+        assert!(running.is_empty());
+        assert!(children.is_empty(), "空闲巡检不应该启动任何 OS Worker");
+        assert!(!repo.has_housekeeping_work().await.expect("查询"));
     }
 }
