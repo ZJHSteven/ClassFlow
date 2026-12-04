@@ -12,21 +12,31 @@
 
 use std::collections::BTreeMap;
 
-use backend::{AppConfig, AppError, run_api_only, run_server, run_worker_once};
+use backend::{
+    AppConfig, AppError, run_api_only, run_course_worker, run_daemon, run_housekeeping_once,
+    run_scan_once, run_server, run_worker_once,
+};
 
 /// 该工具主要供定时计划任务和 Agent 调用，所以帮助文本必须与实现同步。
 /// 独立 Worker 与常驻 API 使用同一个 SQLite，但不能与旧 N100 生产双主。
 const HELP: &str = r#"ClassFlow backend
 
 用法：
-  backend.exe [--combined|--api|--worker-once|--auth-check]
+  backend.exe [--daemon|--api|--combined]
+  backend.exe --course-worker "<course_key>"
+  backend.exe [--scan-once|--housekeeping-once|--auth-check]
   backend.exe --help
 
 模式：
-  --combined       原 N100 兼容模式：API/下载/ASR/Notes/邮件全常驻（默认）
-  --api            只运行 HTTP API；任务只写入 SQLite，后台任务由独立 Worker 消费
-  --worker-once    一次性扫描 Smart Class、处理积压任务与笔记/通知，然后主动退出
-                   建议每10分钟用 Windows 计划任务启动并启用 IgnoreNew 单实例
+  --daemon         正式推荐模式：轻量HTTP API+内部10分钟调度（默认）
+                   Windows任务计划程序只托管这一项进程；发生故障时重新拉起
+  --course-worker  指定课程独立子进程，自动取得课程OS文件锁并恢复该课任务
+                   每门课程处理后退出；并行课程数量由Daemon内部控制
+  --scan-once      独立短寿命扫描进程；由Daemon内部调度，不注册计划任务
+  --housekeeping-once  独立处理Notes、课表、摘要邮件和Push并退出
+  --combined       历史兼容模式，所有后台轮询在单一进程内，正式部署不使用
+  --api            仅调试HTTP API；任务写入SQLite但不自动处理
+  --worker-once    历史一次性批处理入口；正式部署使用课程独立Worker
   --auth-check     用真实 GetMyVideoList 业务 API 检查 Cookie，打印结果后退出
                    注意：有效登录探针不保证服务器续期 Cookie
   --help, -h      显示帮助
@@ -138,7 +148,11 @@ fn bootstrap_private_config() -> Result<(), AppError> {
 fn main() -> Result<(), AppError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = match args.as_slice() {
-        [] => "combined",
+        [] => "daemon",
+        [s] if s == "--daemon" => "daemon",
+        [s, _] if s == "--course-worker" => "course",
+        [s] if s == "--scan-once" => "scan",
+        [s] if s == "--housekeeping-once" => "housekeeping",
         [s] if s == "--combined" => "combined",
         [s] if s == "--api" => "api",
         [s] if s == "--worker-once" => "worker",
@@ -158,12 +172,17 @@ fn main() -> Result<(), AppError> {
         .enable_all()
         .build()
         .map_err(|error| AppError::Internal(format!("Tokio Runtime 初始化失败: {error}")))?;
-    runtime.block_on(async_main(mode))
+    let course_key = if mode == "course" { Some(args[1].clone()) } else { None };
+    runtime.block_on(async_main(mode, course_key.as_deref()))
 }
 
-async fn async_main(mode: &str) -> Result<(), AppError> {
+async fn async_main(mode: &str, course_key: Option<&str>) -> Result<(), AppError> {
     let config = AppConfig::from_env()?;
     match mode {
+        "daemon" => run_daemon(config).await,
+        "course" => run_course_worker(config, course_key.unwrap_or_default()).await,
+        "scan" => run_scan_once(config).await,
+        "housekeeping" => run_housekeeping_once(config).await,
         "api" => run_api_only(config).await,
         "worker" => run_worker_once(config).await,
         "auth" => {
