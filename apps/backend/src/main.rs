@@ -30,6 +30,8 @@ const HELP: &str = r#"ClassFlow backend
 模式：
   --daemon         正式推荐模式：轻量HTTP API+内部10分钟调度（默认）
                    Windows任务计划程序只托管这一项进程；发生故障时重新拉起
+                   CLASSFLOW_TASK_WORKER_COUNT 设置同时执行课程数，最多10门
+                   空闲时不预创建 Worker；每节课的 aria2 Range 下载可独立并发
   --course-worker  指定课程独立子进程，参数是UTF-8课程键的十六进制编码
                    避免Windows进程参数中的中文课程名经PowerShell/代理时损坏
                    每门课程处理后退出；并行课程数量由Daemon内部控制

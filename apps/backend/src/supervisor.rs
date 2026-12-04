@@ -86,9 +86,12 @@ pub fn spawn_supervisor(state: AppState) {
     tokio::spawn(async move {
         let repo = state.repo.clone();
         let config = state.config.clone();
-        // 常驻内存优先：只有真正有多门不同课程待处理时才扩容独立 Worker。
-        // 单门课一律只有一个进程；上限适中，避免瞬间复制很多网络/ASR对象。
-        let max_concurrent = config.task_worker_count.clamp(1, 3);
+        // 配置表示「同时处理的课程数」，不是空闲时预先启动的线程数量。
+        // 用户在 Windows 直连 Smart Class 后允许最高十节课并行处理。
+        // Daemon 仅查询 SQLite 的 course_key，有几门真正的 pending 课程
+        // 才启动几个短寿命 Worker，空闲时仍然是零个重型 Worker。
+        // 单个课程中的片段依旧串行，防止并发写入同一份合并课程 Markdown。
+        let max_concurrent = configured_max_courses(config.task_worker_count);
         // 任务计划程序只拉起 Daemon；所有下述时间间隔完全属于本进程内部。
         let poll_secs = config.smartclass_poll_interval_secs.max(60);
         let mut poll = tokio::time::interval(Duration::from_secs(poll_secs));
@@ -205,6 +208,12 @@ pub fn spawn_supervisor(state: AppState) {
     });
 }
 
+/// 只约束实际可并行的课程数：避免误将下载的 8 路 Range 连接当成 8 个 Worker。
+/// 单个 Worker 还可以在自己的 aria2 下载进程内部使用多个 Range 连接。
+fn configured_max_courses(value: usize) -> usize {
+    value.clamp(1, 10)
+}
+
 fn log_child_exit(label: &str, status: &Result<ExitStatus, std::io::Error>) {
     match status {
         Ok(exit) if exit.success() => info!("{label} 子进程完成，内存已释放"),
@@ -216,6 +225,14 @@ fn log_child_exit(label: &str, status: &Result<ExitStatus, std::io::Error>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn course_concurrency_supports_ten_without_preallocating_workers() {
+        assert_eq!(configured_max_courses(0), 1);
+        assert_eq!(configured_max_courses(3), 3);
+        assert_eq!(configured_max_courses(10), 10);
+        assert_eq!(configured_max_courses(99), 10);
+    }
 
     #[tokio::test]
     async fn empty_course_queue_never_spawns_heavy_worker() {
