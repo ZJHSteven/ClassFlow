@@ -51,6 +51,21 @@ fn is_loopback_gateway(base_url: &str) -> bool {
         })
 }
 
+#[cfg(test)]
+mod loopback_tests {
+    use super::is_loopback_gateway;
+
+    #[test]
+    fn loopback_submission_has_no_obsolete_cross_machine_limit() {
+        assert!(is_loopback_gateway("http://127.0.0.1:6017"));
+        assert!(is_loopback_gateway("http://localhost:6017/v1"));
+        assert!(is_loopback_gateway("http://[::1]:6017"));
+        assert!(!is_loopback_gateway("https://capswriter.zjhstudio.com"));
+        assert!(!is_loopback_gateway("http://127.0.0.1.attacker.example"));
+        assert!(!is_loopback_gateway("invalid-address"));
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct SubmitResponse {
     id: String,
