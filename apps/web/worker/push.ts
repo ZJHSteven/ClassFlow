@@ -4,30 +4,21 @@
  * 设计目标：
  * 1. 浏览器只负责登记标准 PushSubscription，不接触 VAPID 私钥。
  * 2. ClassFlow backend 继续使用现有 stage_events outbox，并把高信号事件 POST 到 Worker。
- * 3. 正式使用 D1 存储订阅：每个 endpoint 单独 upsert/delete，避免 R2 单 JSON 并发覆盖。
- * 4. 若 D1 不可用，应明确报错并保留待通知事件，绝不静默退回已经退役的 R2。
+ * 3. 系统只有一部个人 iPhone。唯一的 endpoint/p256dh/auth 组合保存在
+ *    Cloudflare Secret 中，与 VAPID 密钥一起通过 env 读取，不需要数据库。
+ * 4. 重复注册相同订阅时幂等成功；如果 iOS 更新了订阅，由管理员更新 Secret。
  *
  * Worker 无需在 Windows 常驻；Windows 后端只提交状态事件，由 Cloudflare 推送。
  */
 import webpush from 'web-push'
 
 export interface PushEnv {
-  PUSH_DB?: D1PushDatabase
+  /** Secret：单一 iPhone 的 PushSubscription JSON，不得写入源码。 */
+  PUSH_SUBSCRIPTION_JSON?: string
   VAPID_PUBLIC_KEY?: string
   VAPID_PRIVATE_KEY?: string
   VAPID_SUBJECT?: string
   CLASSFLOW_PUBLIC_ORIGIN?: string
-}
-
-/** D1 绑定的可测试最小接口，开发测试不依赖 Cloudflare 运行时。 */
-export interface D1PushDatabase {
-  prepare(sql: string): {
-    bind(...params: Array<string | number | null>): {
-      all<T>(): Promise<{ results: T[] }>
-      first<T>(): Promise<T | null>
-      run(): Promise<{ meta?: { changes?: number } }>
-    }
-  }
 }
 
 export interface BrowserPushSubscriptionInput {
@@ -49,17 +40,6 @@ interface StoredPushSubscription extends BrowserPushSubscriptionInput {
 interface SubscriptionStore {
   version: 1
   subscriptions: StoredPushSubscription[]
-}
-
-interface PushRow {
-  id: string
-  endpoint: string
-  p256dh: string
-  auth: string
-  expiration_time: number | null
-  user_agent: string | null
-  created_at: string
-  updated_at: string
 }
 
 export interface StageEventWebhookPayload {
@@ -84,11 +64,6 @@ interface DeclarativePushPayload {
     silent: false
     tag: string
   }
-}
-
-function requirePushDb(env: PushEnv): D1PushDatabase {
-  if (!env.PUSH_DB) throw new Error('Cloudflare D1 PUSH_DB 未配置，Web Push 无法保存订阅')
-  return env.PUSH_DB
 }
 
 function requirePushConfig(env: PushEnv) {
@@ -125,54 +100,50 @@ async function idForEndpoint(endpoint: string): Promise<string> {
 }
 
 async function readStore(env: PushEnv): Promise<SubscriptionStore> {
-  // D1 数据库是唯一订阅来源：无需 R2 绑定/JSON 双写，也不会发生全量覆盖竞态。
-  const result = await requirePushDb(env).prepare(
-    'SELECT id, endpoint, p256dh, auth, expiration_time, user_agent, created_at, updated_at FROM push_subscriptions',
-  ).bind().all<PushRow>()
+  // 仅保存一个设备，Secret 的内容是一小段 JSON，运行中只按需解析，
+  // 不打开数据库，不同步其他机器，也不保留常驻内存缓存。
+  const raw = env.PUSH_SUBSCRIPTION_JSON?.trim()
+  if (!raw) throw new Error('尚未配置唯一 iPhone 的 PUSH_SUBSCRIPTION_JSON Secret')
+  let parsed: BrowserPushSubscriptionInput
+  try {
+    parsed = JSON.parse(raw) as BrowserPushSubscriptionInput
+    assertSubscription(parsed)
+  }
+  catch {
+    throw new Error('PUSH_SUBSCRIPTION_JSON 格式错误，请重新配置 PushSubscription')
+  }
+  const id = await idForEndpoint(parsed.endpoint)
   return {
     version: 1,
-    subscriptions: result.results.map(row => ({
-      id: row.id,
-      endpoint: row.endpoint,
-      keys: { p256dh: row.p256dh, auth: row.auth },
-      expirationTime: row.expiration_time,
-      userAgent: row.user_agent,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    })),
+    subscriptions: [{
+      id,
+      endpoint: parsed.endpoint,
+      keys: parsed.keys,
+      expirationTime: parsed.expirationTime ?? null,
+      userAgent: null,
+      createdAt: '',
+      updatedAt: '',
+    }],
   }
 }
 
 export async function upsertPushSubscription(
   env: PushEnv,
   input: BrowserPushSubscriptionInput,
-  userAgent?: string | null,
+  _userAgent?: string | null,
 ) {
   assertSubscription(input)
-  const db = requirePushDb(env)
-  const now = new Date().toISOString()
-  const id = await idForEndpoint(input.endpoint)
-  // 按端点幂等更新，created_at 保持初次值；并发订阅不会互相覆盖。
-  await db.prepare(
-    'INSERT INTO push_subscriptions (id, endpoint, p256dh, auth, expiration_time, user_agent, created_at, updated_at) '
-    + 'VALUES (?, ?, ?, ?, ?, ?, ?, ?) '
-    + 'ON CONFLICT(endpoint) DO UPDATE SET '
-    + 'p256dh=excluded.p256dh, auth=excluded.auth, expiration_time=excluded.expiration_time, '
-    + 'user_agent=COALESCE(excluded.user_agent, push_subscriptions.user_agent), updated_at=excluded.updated_at',
-  ).bind(id, input.endpoint, input.keys.p256dh, input.keys.auth,
-    input.expirationTime ?? null, userAgent?.slice(0, 512) ?? null, now, now).run()
-  const count = await db.prepare('SELECT count(*) AS count FROM push_subscriptions')
-    .bind().first<{ count: number }>()
-  return { id, subscriptionCount: count?.count ?? 0 }
+  const saved = (await readStore(env)).subscriptions[0]
+  if (saved.endpoint !== input.endpoint
+    || saved.keys.p256dh !== input.keys.p256dh
+    || saved.keys.auth !== input.keys.auth) {
+    throw new Error('iPhone 订阅已变化；请由管理员更新 Cloudflare PUSH_SUBSCRIPTION_JSON Secret')
+  }
+  return { id: saved.id, subscriptionCount: 1 }
 }
 
-export async function deletePushSubscription(env: PushEnv, endpoint: string) {
-  const db = requirePushDb(env)
-  const result = await db.prepare('DELETE FROM push_subscriptions WHERE endpoint=?')
-    .bind(endpoint).run()
-  const count = await db.prepare('SELECT count(*) AS count FROM push_subscriptions')
-    .bind().first<{ count: number }>()
-  return { deleted: (result.meta?.changes ?? 0) > 0, subscriptionCount: count?.count ?? 0 }
+export async function deletePushSubscription(_env: PushEnv, _endpoint: string) {
+  throw new Error('单设备订阅由 Cloudflare Secret 管理；如需撤销推送，请删除 PUSH_SUBSCRIPTION_JSON Secret')
 }
 
 function asWebPushSubscription(record: StoredPushSubscription): webpush.PushSubscription {
@@ -348,10 +319,10 @@ export async function dispatchStageEvent(env: PushEnv, event: StageEventWebhookP
     }
   }
 
-  for (const endpoint of deadEndpoints) {
-    // D1 删除单行，无整份 JSON 回写，也不会覆盖同时注册的设备。
-    await requirePushDb(env).prepare('DELETE FROM push_subscriptions WHERE endpoint=?')
-      .bind(endpoint).run()
+  if (deadEndpoints.size > 0) {
+    // 旧 endpoint 失效时让 Backend outbox 保留失败及重试记录，而不是
+    // 静默删除唯一订阅，提醒管理员更新 Cloudflare Secret。
+    throw new Error('iPhone 订阅已失效（HTTP 404/410），需更新 Cloudflare Secret')
   }
 
   // 只要还有活订阅但某台设备发送失败，就向 backend 返回失败，让现有 outbox 退避重试。
