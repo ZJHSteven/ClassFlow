@@ -190,10 +190,48 @@ function trimText(value: string, maxLength: number): string {
   return normalized.slice(0, Math.max(0, maxLength - 1)).trimEnd() + '…'
 }
 
+/**
+ * 个人通知只需要「哪节课、哪个阶段、结果如何」三个变量。
+ * 课程名通常是 “实验诊断学 · 2026-10-26 08:00-09:40”，
+ * 这里拆出课程名和日期，不再重复冗长的流水线说明与防御性提示。
+ */
+function pushCourseLabel(event: StageEventWebhookPayload): { course: string, date: string } {
+  const courseName = event.payload.course_name
+  const raw = typeof courseName === 'string' && courseName.trim()
+    ? courseName.trim()
+    : event.title.split(/\s*[·｜]\s*/u)[0]?.trim() || '课程'
+  const dateValue = event.payload.date
+  const date = typeof dateValue === 'string' && /^\d{4}-\d{2}-\d{2}$/u.test(dateValue)
+    ? dateValue
+    : event.title.match(/\b\d{4}-\d{2}-\d{2}\b/u)?.[0] || ''
+  return { course: trimText(raw, 22), date }
+}
+
+/**
+ * 把网络栈/ASR 的长错误说明压缩成真正需要定位的状态码或原因。
+ * 未知错误保留一小段原文，不丢失诊断能力；完整错误仍存于 SQLite 日志。
+ */
+function shortPushReason(event: StageEventWebhookPayload): string {
+  const structured = event.payload.reason
+  const source = typeof structured === 'string' && structured.trim()
+    ? structured
+    : event.message
+  const http = source.match(/\b(?:http[\s=:]*)?([45]\d\d)\b/iu)
+  if (http) return `HTTP ${http[1]}${/超时|timeout|timed out/iu.test(source) || http[1] === '524' ? ' 超时' : ''}`
+  if (/资源不存在|录播源不存在|404|not found/iu.test(source)) return '资源不存在'
+  if (/未授权|登录失效|unauthorized|cookie/iu.test(source)) return '登录失效'
+  if (/timeout|timed out|超时/iu.test(source)) return '连接超时'
+  const cleaned = source
+    .replace(/^(?:外部服务错误|内部错误|失败|错误)[：:\s]*/u, '')
+    .replace(/^(?:远端\s*)?(?:CapsWriter|ASR)\s*(?:提交|请求|转录)失败[：:\s]*/iu, '')
+  return trimText(cleaned || '原因待查', 46)
+}
+
 export function buildStagePushPayload(
   event: StageEventWebhookPayload,
   publicOrigin: string,
 ): DeclarativePushPayload {
+  const { course, date } = pushCourseLabel(event)
   const isNotesSuccess =
     event.source_kind === 'notes' && event.stage === 'notes' && event.outcome === 'succeeded'
   const isFailure = event.outcome === 'failed'
@@ -203,25 +241,32 @@ export function buildStagePushPayload(
   const isScheduleWarning =
     event.source_kind === 'schedule' && event.stage === 'coverage' && event.outcome === 'warning'
 
-  const title = isNotesSuccess
-    ? 'ClassFlow · 课堂笔记完成'
-    : isFailure
-      ? 'ClassFlow · 流水线异常'
-      : 'ClassFlow'
-
-  const body = isNotesSuccess
-    ? `${event.title} · ${event.message}`
-    : `${event.title} · ${trimText(event.message, 150)}`
-
+  // 特殊阶段合并成易读名称；用户自己开发的系统不需要“流水线异常”等泛化套话。
+  const stageNames: Record<string, string> = {
+    downloading: '下载',
+    extracting_audio: '提音频',
+    uploading_audio: '音频提交',
+    transcribing: '转录',
+    waiting_remote_asr: '转录',
+    remote_asr_queued: '转录',
+    storing_artifacts: '保存',
+    merging_course: '合并',
+    notes: '笔记',
+    email: '摘要邮件',
+    scan: '录播扫描',
+    coverage: '录播',
+  }
+  const stage = stageNames[event.stage] || trimText(event.stage, 12)
+  const outcome = isEmailAccepted || isNotesSuccess ? '完成'
+    : isScheduleWarning ? '缺失'
+      : isFailure ? '失败' : '更新'
+  const finalTitle = `${course} · ${isEmailAccepted ? '笔记' : stage}${outcome}`
+  const reason = isEmailAccepted ? '摘要邮件已发送'
+    : isNotesSuccess ? '已发布'
+      : isScheduleWarning ? '未发现预期录播'
+        : isFailure ? shortPushReason(event) : ''
+  const finalBody = [date, reason].filter(Boolean).join(' · ')
   const navigate = new URL(publicOrigin + '/')
-  const finalTitle = isEmailAccepted
-    ? 'ClassFlow｜课堂处理完成，摘要邮件已发送'
-    : isScheduleWarning
-      ? 'ClassFlow｜课表课程逾期未完成'
-      : title
-  const finalBody = isNotesSuccess
-    ? `${body}（Notes 已发布，摘要邮件仍待确认）`
-    : body
   navigate.searchParams.set('source', 'push')
   if (event.source_kind === 'task') navigate.searchParams.set('task', event.source_id)
 
@@ -229,8 +274,8 @@ export function buildStagePushPayload(
     web_push: 8030,
     app_badge: '1',
     notification: {
-      title: finalTitle,
-      body: trimText(finalBody, 180),
+      title: trimText(finalTitle, 46),
+      body: trimText(finalBody || '查看任务详情', 65),
       navigate: navigate.toString(),
       silent: false,
       tag: `classflow-${event.event_key}`,
