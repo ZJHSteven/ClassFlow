@@ -4,6 +4,8 @@
 .DESCRIPTION
 仅在 -InstallDisabled 显式指定时注册，创建后全部 Disabled，不启动生产。
 使用当前登录账户的 Interactive 令牌，不安装管理员服务，也不绕过审批。
+调度器直接执行 Rust 二进制，由 main.rs 加载受 ACL 保护的配置，不再保留
+一个几十 MiB 的 PowerShell 包装进程占用常驻工作集内存。
 API 登录自启且错误后一分钟恢复最多三次；Worker 每10分钟扫描/处理一次；
 Auth 每小时检测 SmartClass 真实会话状态。所有任务设置 IgnoreNew 防重复。
 N100 停机、最终 SQLite 和 Local Artifact 验收后，才写入生产批准哨兵并启用。
@@ -17,8 +19,6 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$pwsh = (Get-Command pwsh -ErrorAction Stop).Source
-$launcher = Join-Path $AppRoot 'start-classflow.ps1'
 $binary = Join-Path $AppRoot 'backend.exe'
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 
@@ -27,7 +27,7 @@ if (-not $InstallDisabled) {
     Write-Output '实际注册必须提供 -InstallDisabled；任务只登记为 Disabled，绝不启动生产。'
     return
 }
-foreach ($path in @($launcher, $binary)) {
+foreach ($path in @($binary)) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         throw "缺少已验收的正式程序或启动器：$path"
     }
@@ -69,8 +69,12 @@ $specs = @(
 )
 
 foreach ($spec in $specs) {
-    $args = '-NoLogo -NoProfile -NonInteractive -File "{0}" -Root "{1}" -Executable "{2}" -Mode {3}' -f $launcher, $Root, $binary, $spec.Mode
-    $action = New-ScheduledTaskAction -Execute $pwsh -Argument $args -WorkingDirectory $Root
+    $modeArg = switch ($spec.Mode) {
+        'api' { '--api' }
+        'worker' { '--worker-once' }
+        'auth' { '--auth-check' }
+    }
+    $action = New-ScheduledTaskAction -Execute $binary -Argument $modeArg -WorkingDirectory $Root
     $settingsArgs = @{
         MultipleInstances = 'IgnoreNew'
         StartWhenAvailable = $true
