@@ -13,13 +13,13 @@
 2. 测试可以稳定落在本地临时目录，不依赖真实云存储。
 */
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::{Component, Path, PathBuf}, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use aws_credential_types::Credentials;
 use aws_sdk_s3::{Client as S3Client, primitives::ByteStream};
 use reqwest::{Client as HttpClient, Url, redirect::Policy};
-use tokio::{fs, sync::Semaphore};
+use tokio::{fs, io::AsyncWriteExt, sync::Semaphore};
 use tracing::warn;
 
 use crate::{
@@ -137,21 +137,69 @@ impl LocalArtifactStore {
     pub fn new(root: PathBuf) -> Self {
         Self { root }
     }
+
+    /// 限制本地 Artifact key 为相对路径。Windows 生产环境不能允许任意的
+    /// ..、盘符、反斜杠或绝对路径从文件下载接口逃逸到配置/凭据目录。
+    fn checked_path(&self, key: &str) -> AppResult<PathBuf> {
+        if key.is_empty() || key.contains('\\') || key.contains(':') || key.contains('\0') {
+            return Err(AppError::BadRequest("非法的本地产物路径".into()));
+        }
+        let path = Path::new(key);
+        if !path.components().all(|segment| matches!(segment, Component::Normal(_))) {
+            return Err(AppError::BadRequest("产物路径必须是无父目录跳转的相对路径".into()));
+        }
+        Ok(self.root.join(path))
+    }
+
+    /// 检查真实路径，进一步阻止本机留下的符号链接指向 Artifact 根目录以外。
+    async fn ensure_path_inside_root(&self, target: &Path) -> AppResult<()> {
+        let root = fs::canonicalize(&self.root).await?;
+        let actual = fs::canonicalize(target).await?;
+        if !actual.starts_with(root) {
+            return Err(AppError::BadRequest("产物路径越出专用数据目录".into()));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl ArtifactStore for LocalArtifactStore {
     async fn put_bytes(&self, path: &str, _content_type: &str, bytes: Vec<u8>) -> AppResult<()> {
-        let full_path = self.root.join(path);
+        let full_path = self.checked_path(path)?;
         if let Some(parent) = full_path.parent() {
             fs::create_dir_all(parent).await?;
+            self.ensure_path_inside_root(parent).await?;
         }
-        fs::write(full_path, bytes).await?;
+        // 同一目录临时文件 + 原子替换：断电/进程中断不能留下半截的 course.md。
+        // UUID 避免多个课程 Worker 写相同目录时踩到共同临时文件名。
+        let scratch = full_path.with_file_name(format!(
+            ".classflow-{}.tmp",
+            uuid::Uuid::new_v4()
+        ));
+        let result: AppResult<()> = async {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&scratch)
+                .await?;
+            file.write_all(&bytes).await?;
+            file.sync_all().await?;
+            drop(file);
+            fs::rename(&scratch, &full_path).await?;
+            Ok(())
+        }.await;
+        if result.is_err() {
+            let _ = fs::remove_file(&scratch).await;
+        }
+        result?;
         Ok(())
     }
 
     async fn get_bytes(&self, path: &str) -> AppResult<StoredObject> {
-        let full_path = self.root.join(path);
+        let full_path = self.checked_path(path)?;
+        if full_path.exists() {
+            self.ensure_path_inside_root(&full_path).await?;
+        }
         let bytes = fs::read(&full_path).await.map_err(|error| {
             AppError::NotFound(format!("未找到产物 {}: {}", full_path.display(), error))
         })?;
@@ -171,7 +219,10 @@ impl ArtifactStore for LocalArtifactStore {
     }
 
     async fn delete(&self, path: &str) -> AppResult<()> {
-        let full_path = self.root.join(path);
+        let full_path = self.checked_path(path)?;
+        if full_path.exists() {
+            self.ensure_path_inside_root(&full_path).await?;
+        }
         match fs::remove_file(&full_path).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
