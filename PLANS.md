@@ -1,3 +1,21 @@
+# 2026-12-04 21:45 用户纠正｜单系统守护任务、内部调度与业务存储单份
+
+**覆盖今晚旧三计划任务设计的最新明确决策**：
+
+1. Windows Task Scheduler 仅安装一个 ClassFlow-Daemon 用户级守护任务（负责开机/登录自动启动、异常退出重启，IgnoreNew），绝不把十分钟扫描/每小时认证交给计划任务触发。Daemon 内部 Tokio sleep/interval 调度；检查周期是业务配置，可以热调整。
+2. Daemon 长驻仅 API + 小型协调器 + SQLite 状态连接 + 通知 outbox；每门课程由一个独立子进程 Worker 处理，允许多门课并行，每个进程单独持有下载/FFmpeg/ASR/Notes/发布状态，完成即退出；并发有上限并按照课程唯一键抢占，不能同一课程重复写。Worker 可接受冷启动。
+3. 明确分离登录检查/续期与 Smart Class 录播列表扫描；登录探针返回正常不代表续期成功。实验课沿用现有课表字段不误报。
+4. 保留每门课程一份最终合并 ASR Markdown、Notes Markdown、摘要 Markdown；与音频/时间轴有关的完整历史交 RecordHub（真实音频才能 Forced Align），其完成持久化确认前不能删除旧段 JSON 或 SQLite checkpoint；不要为了节省空间导致历史数据不可恢复。对同一课不同片段在临时阶段仍可存在，业务完成后最终文件只保留单份。
+5. Web Push 订阅不是日志：必须保存 endpoint、p256dh、auth（有可能需要在云边缘取出），但不必用 D1。设计为 Windows SQLite 保存唯一订阅；Cloudflare Worker 作为无状态 WebPush 签名/分发网关，每次通过受保护后端获取订阅，手机注册由 Worker 转发本地；邮件 Worker 只做触发。先证实全链路后再移除 D1 绑定和安全删除 D1；原订阅不得丢。
+6. N100 已停止，当前单主是 Windows API，Cloudflare 已切 Windows，现有3条计划任务均存在。改造采用 build/test→停止旧3任务→切换到唯一新任务→功能验收→原任务删除，必须确保生产 API 不意外丢失或双主。
+7. 中断前 R2 已从 Cloudflare Worker 绑定剥离并发布 b31db0a4，原 R2 988 个对象仍保存、绝不提前删除；17 个旧失败音频链接 HEAD 均200但尚未重试。
+
+**分期验收**：
+
+- 先做内部周期触发 + 进程隔离、缩并任务计划并实测进程与内存；同一课程多片段时数据写入不能互相冲突。
+- 再把 Push 订阅迁回本地 SQLite、验证公网注册/推送；释放 Cloudflare D1 限额。
+- 最后按课程合并归档、与 RecordHub 幂等传输时间轴及旧实体清理；失败任务先小批验证再全部补跑。
+
 # ExecPlan｜2026-12-04 晚：ClassFlow Windows 轻量化与 R2 完整退役
 
 **已确定的产品决策（不再按 N1/N100 的旧限制设计）**
