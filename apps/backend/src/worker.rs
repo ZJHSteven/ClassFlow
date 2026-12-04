@@ -461,7 +461,7 @@ async fn process_task(state: AppState, task_id: &str) -> AppResult<()> {
         .map_err(|error| AppError::Internal(format!("转写结果 JSON 化失败: {error}")))?;
     state
         .repo
-        .mark_task_succeeded(
+        .stage_task_artifacts(
             task_id,
             TaskSuccessUpdate {
                 uploaded_source_url: &final_uploaded_source_url,
@@ -493,7 +493,18 @@ async fn process_task(state: AppState, task_id: &str) -> AppResult<()> {
     state.pipeline.cleanup_dir(&work_dir).await?;
     state
         .repo
-        .update_task_stage(task_id, TaskStage::Done, "任务已完成")
+        .mark_task_succeeded(
+            task_id,
+            TaskSuccessUpdate {
+                uploaded_source_url: &final_uploaded_source_url,
+                transcript_text: &transcript.text_accu,
+                transcript_json: &transcript_json,
+                segment_markdown_path: &segment_markdown_path,
+                segment_json_path: &segment_json_path,
+                course_manifest_path: &manifest_path,
+                merged_markdown_path: &merged_markdown_path,
+            },
+        )
         .await?;
     state.notify_task_list_changed();
 
@@ -1160,7 +1171,7 @@ pub async fn sync_course_artifacts(
     state: AppState,
     sample_task: &crate::models::TaskRecord,
 ) -> AppResult<()> {
-    let course_tasks = state
+    let mut course_tasks = state
         .repo
         .list_tasks_by_course_key(&sample_task.course_key)
         .await?;
@@ -1172,10 +1183,29 @@ pub async fn sync_course_artifacts(
         return Ok(());
     }
 
+    // 新处理的片段仍为 running/merging_course。仅在内存里把已经写好分段产物的
+    // 片段临时视为 succeeded，以供课程合并使用；数据库绝不提前宣布成功。
+    // 若进程在写 manifest 或 merged 稿时崩溃，下次能从 running 状态恢复。
+    for task in &mut course_tasks {
+        if task.id == sample_task.id
+            && task.status == TaskStatus::Running
+            && task.stage == TaskStage::MergingCourse
+            && task.transcript_text.is_some()
+            && task.segment_markdown_path.is_some()
+            && task.segment_json_path.is_some()
+        {
+            task.status = TaskStatus::Succeeded;
+            task.stage = TaskStage::Done;
+        }
+    }
     let summary = state
         .repo
         .get_course_detail(&sample_task.course_key)
         .await?;
+    let successful_segment_count = course_tasks
+        .iter()
+        .filter(|task| task.status == TaskStatus::Succeeded)
+        .count();
     let manifest = build_manifest_json(
         &course_tasks,
         &crate::models::CourseSummaryResponse {
@@ -1185,9 +1215,9 @@ pub async fn sync_course_artifacts(
             teacher_name: summary.teacher_name.clone(),
             date: summary.date.clone(),
             received_segment_count: summary.received_segment_count,
-            successful_segment_count: summary.successful_segment_count,
+            successful_segment_count,
             has_failed_segment: summary.has_failed_segment,
-            merged_markdown_path: if summary.successful_segment_count > 0 {
+            merged_markdown_path: if successful_segment_count > 0 {
                 Some(merged_markdown_path.clone())
             } else {
                 None
@@ -1207,7 +1237,7 @@ pub async fn sync_course_artifacts(
         )
         .await?;
 
-    if summary.successful_segment_count == 0 {
+    if successful_segment_count == 0 {
         state.artifact_store.delete(&merged_markdown_path).await?;
         return Ok(());
     }
