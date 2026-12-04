@@ -76,7 +76,7 @@ pub fn spawn_class_monitor(state: AppState) {
     });
 }
 
-async fn audit_classes(state: &AppState) -> AppResult<()> {
+pub async fn audit_classes(state: &AppState) -> AppResult<()> {
     let since = NaiveDate::parse_from_str(&state.config.schedule_monitor_since_date, "%Y-%m-%d")
         .map_err(|error| AppError::Config(format!("课表巡检起始日期格式错误: {error}")))?;
     let shanghai = FixedOffset::east_opt(8 * 3600)

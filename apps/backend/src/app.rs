@@ -32,10 +32,10 @@ use crate::{
     repository::Repository,
     routes::build_router,
     schedule::CourseSchedule,
-    smartclass::spawn_smartclass_collector,
+    smartclass::{spawn_smartclass_collector, scan_smartclass_once},
     smartclass_session::SmartClassSessionManager,
     summary_email::spawn_summary_email_worker,
-    worker::{TaskQueue, cleanup_stale_temp_dirs, spawn_workers},
+    worker::{TaskQueue, cleanup_stale_temp_dirs, spawn_workers, persist_only_queue},
 };
 
 #[derive(Clone)]
@@ -78,10 +78,20 @@ impl AppState {
 }
 
 pub async fn run_server(config: AppConfig) -> AppResult<()> {
+    run_server_role(config, false).await
+}
+
+/// 常驻控制层仅响应 HTTP 请求与读写任务状态；后台工作由单独 worker-once 执行。
+pub async fn run_api_only(config: AppConfig) -> AppResult<()> {
+    run_server_role(config, true).await
+}
+
+async fn run_server_role(config: AppConfig, api_only: bool) -> AppResult<()> {
     init_tracing();
-    let state = build_state(config).await?;
+    let state = build_state_with_mode(config, !api_only).await?;
     let router = build_app(state.clone());
 
+    if !api_only {
     state
         .repo
         .prune_task_events(
@@ -119,6 +129,9 @@ pub async fn run_server(config: AppConfig) -> AppResult<()> {
     spawn_notes_worker(state.clone());
     spawn_summary_email_worker(state.clone());
     spawn_notification_worker(state.clone());
+    } else {
+        info!("ClassFlow API 常驻控制层：后台扫描、下载/ASR、Notes、邮件及 Push 均由独立进程承担");
+    }
 
     let listener = tokio::net::TcpListener::bind(state.config.bind_addr).await?;
     info!("ClassFlow backend 正在监听 {}", state.config.bind_addr);
@@ -127,6 +140,44 @@ pub async fn run_server(config: AppConfig) -> AppResult<()> {
         .await
         .map_err(|error| crate::error::AppError::Internal(format!("HTTP 服务异常退出: {error}")))?;
 
+    Ok(())
+}
+
+/// Windows 计划任务每次执行一个完整业务周期，完成后进程退出释放重型依赖内存。
+/// API 进程可以继续接收新任务，只会写入 SQLite；下一轮从数据库找待处理任务。
+pub async fn run_worker_once(config: AppConfig) -> AppResult<()> {
+    init_tracing();
+    let state = build_state_with_mode(config, true).await?;
+    cleanup_stale_temp_dirs(
+        &state.config.temp_root.join("jobs"),
+        state.config.cleanup_hours,
+        &state.repo,
+    ).await?;
+    state.repo.normalize_interrupted_running_tasks().await?;
+    for task_id in state.repo.list_recoverable_task_ids().await? {
+        state.queue.enqueue(task_id)?;
+    }
+    if state.config.smartclass_collector_enabled {
+        if let Err(error) = scan_smartclass_once(state.clone()).await {
+            warn!("单轮 SmartClass 扫描失败；仍继续处理数据库任务: {error}");
+        }
+    }
+    // 任务可能耗时几十分钟，不因下一次计划任务触发就强制杀死本轮下载。
+    // Windows IgnoreNew + 文件锁双重保证不会同时运行两个工作进程。
+    state.queue.wait_for_idle(std::time::Duration::from_secs(4 * 60 * 60)).await?;
+    if state.config.notes_enabled {
+        crate::notes::run_notes_cycle(state.clone()).await?;
+    }
+    if state.config.schedule_monitor_enabled {
+        crate::class_monitor::audit_classes(&state).await?;
+    }
+    if state.config.summary_email_enabled {
+        crate::summary_email::run_summary_email_cycle(&state).await?;
+    }
+    if state.config.notifications_enabled {
+        crate::notifications::run_notification_cycle(&state).await?;
+    }
+    info!("独立 Worker 本轮工作完成，正常退出");
     Ok(())
 }
 
@@ -140,6 +191,10 @@ pub fn build_app(state: AppState) -> Router {
 }
 
 pub async fn build_state(config: AppConfig) -> AppResult<AppState> {
+    build_state_with_mode(config, true).await
+}
+
+async fn build_state_with_mode(config: AppConfig, enable_workers: bool) -> AppResult<AppState> {
     tokio::fs::create_dir_all(config.temp_root.join("jobs")).await?;
     tokio::fs::create_dir_all(&config.local_artifact_root).await?;
     tokio::fs::create_dir_all("./data").await?;
@@ -209,14 +264,17 @@ pub async fn build_state(config: AppConfig) -> AppResult<AppState> {
         task_list_events,
     };
 
-    let queue = spawn_workers(state.clone(), config.task_worker_count);
+    let queue = if enable_workers {
+        spawn_workers(state.clone(), config.task_worker_count)
+    } else {
+        persist_only_queue()
+    };
     state.queue = queue;
     Ok(state)
 }
 
 fn spawn_workers_placeholder() -> TaskQueue {
-    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel::<String>();
-    TaskQueue { sender }
+    persist_only_queue()
 }
 
 fn init_tracing() {

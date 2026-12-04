@@ -40,7 +40,7 @@ pub fn spawn_notification_worker(state: AppState) {
     });
 }
 
-async fn run_notification_cycle(state: &AppState) -> AppResult<()> {
+pub async fn run_notification_cycle(state: &AppState) -> AppResult<()> {
     let events = state.repo.list_deliverable_stage_events(20).await?;
     if events.is_empty() {
         return Ok(());
