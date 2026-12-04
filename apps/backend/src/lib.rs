@@ -35,9 +35,13 @@ pub mod routes;
 pub mod schedule;
 pub mod smartclass;
 pub mod smartclass_session;
+pub mod supervisor;
 pub mod summary_email;
 pub mod worker;
 
-pub use app::{AppState, build_app, run_api_only, run_server, run_worker_once};
+pub use app::{
+    AppState, build_app, run_api_only, run_course_worker, run_daemon, run_housekeeping_once,
+    run_scan_once, run_server, run_worker_once,
+};
 pub use config::AppConfig;
 pub use error::{AppError, AppResult};

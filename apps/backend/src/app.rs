@@ -86,6 +86,86 @@ pub async fn run_api_only(config: AppConfig) -> AppResult<()> {
     run_server_role(config, true).await
 }
 
+/// 新生产模式：Windows 只托管这一项 Daemon。
+///
+/// Daemon 自己每10分钟唤醒一次内部协调器。协调器再按需启动扫描器、笔记处理器、
+/// 每门课程各自独立的进程；真正耗内存的任务进程结束即释放整个地址空间。
+/// 常驻 API 只保留数据库连接池与状态对象，不持有任务执行线程。
+pub async fn run_daemon(config: AppConfig) -> AppResult<()> {
+    init_tracing();
+    tokio::fs::create_dir_all(&config.temp_root).await?;
+    let _guard = acquire_named_lock(&config.temp_root, "classflow-daemon.lock")?;
+    let state = build_state_with_mode(config, false).await?;
+    crate::supervisor::spawn_supervisor(state.repo.clone(), state.config.clone());
+    let router = build_app(state.clone());
+    let listener = tokio::net::TcpListener::bind(state.config.bind_addr).await?;
+    info!("ClassFlow Daemon 常驻：HTTP API + 内部调度器，监听 {}", state.config.bind_addr);
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .map_err(|error| crate::error::AppError::Internal(format!("Daemon HTTP 服务异常退出: {error}")))?;
+    Ok(())
+}
+
+/// 调度器触发的短寿命扫描子进程。单独启动的意义是及时释放网络会话内存。
+pub async fn run_scan_once(config: AppConfig) -> AppResult<()> {
+    init_tracing();
+    tokio::fs::create_dir_all(&config.temp_root).await?;
+    let _lock = acquire_named_lock(&config.temp_root, "classflow-scan.lock")?;
+    if config.smartclass_collector_enabled {
+        let state = build_state_with_mode(config, false).await?;
+        scan_smartclass_once(state).await?;
+    }
+    Ok(())
+}
+
+/// Notes/邮箱/Push/课表巡检使用临时进程，和数据下载彼此独立。
+/// 使用全局锁，避免上一次大模型笔记耗时20分钟时，下一轮又发起相同请求。
+pub async fn run_housekeeping_once(config: AppConfig) -> AppResult<()> {
+    init_tracing();
+    tokio::fs::create_dir_all(&config.temp_root).await?;
+    let _lock = acquire_named_lock(&config.temp_root, "classflow-housekeeping.lock")?;
+    let state = build_state_with_mode(config, false).await?;
+    if state.config.notes_enabled {
+        crate::notes::run_notes_cycle(state.clone()).await?;
+    }
+    if state.config.schedule_monitor_enabled {
+        crate::class_monitor::audit_classes(&state).await?;
+    }
+    if state.config.summary_email_enabled {
+        crate::summary_email::run_summary_email_cycle(&state).await?;
+    }
+    if state.config.notifications_enabled {
+        crate::notifications::run_notification_cycle(&state).await?;
+    }
+    Ok(())
+}
+
+/// 每一门课程的全部片段由自己的 OS 进程串行处理；不同课程之间可并行。
+/// 课程级文件锁先于运行状态恢复，保证其他 Worker 不会因全局恢复误改在途任务。
+pub async fn run_course_worker(mut config: AppConfig, course_key: &str) -> AppResult<()> {
+    init_tracing();
+    tokio::fs::create_dir_all(&config.temp_root).await?;
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(course_key.as_bytes());
+    let filename = format!("classflow-course-{}.lock", hex::encode(&hash[..12]));
+    let _lock = acquire_named_lock(&config.temp_root, &filename)?;
+    // 独立进程内只设一个片段执行线程，避免同时处理同一课程的多个分段时
+    // 相互覆盖合并稿；跨课程的并发由 Daemon 子进程数量统一控制。
+    config.task_worker_count = 1;
+    let state = build_state_with_mode(config, true).await?;
+    let recovered = state.repo.normalize_interrupted_course(course_key).await?;
+    if recovered > 0 {
+        warn!("恢复课程中断的片段任务: course_key={course_key}, count={recovered}");
+    }
+    for task_id in state.repo.list_pending_ids_for_course(course_key).await? {
+        state.queue.enqueue(task_id)?;
+    }
+    state.queue.wait_for_idle(std::time::Duration::from_secs(4 * 60 * 60)).await?;
+    info!("课程独立 Worker 完成并释放内存: course_key={course_key}");
+    Ok(())
+}
+
 async fn run_server_role(config: AppConfig, api_only: bool) -> AppResult<()> {
     init_tracing();
     let state = build_state_with_mode(config, !api_only).await?;
@@ -194,8 +274,14 @@ pub async fn run_worker_once(config: AppConfig) -> AppResult<()> {
 /// Windows 和 Linux 都使用内核提供的文件锁，自动随句柄释放。
 /// 不使用 create_new 的“锁文件是否存在”作为判据，否则意外断电会永久卡住任务。
 fn acquire_worker_lock(temp_root: &std::path::Path) -> AppResult<std::fs::File> {
+    acquire_named_lock(temp_root, "classflow-worker.lock")
+}
+
+/// 内核锁持有者异常退出时，由 OS 自动释放句柄；
+/// 不使用易受进程崩溃影响的“仅靠锁文件存在判定”。
+fn acquire_named_lock(temp_root: &std::path::Path, name: &str) -> AppResult<std::fs::File> {
     use std::fs::OpenOptions;
-    let lock_file = temp_root.join("classflow-worker.lock");
+    let lock_file = temp_root.join(name);
     let file = OpenOptions::new()
         .create(true)
         .write(true)
