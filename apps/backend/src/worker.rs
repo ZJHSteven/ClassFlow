@@ -39,19 +39,50 @@ const DASHSCOPE_TASK_ID_REUSE_MAX_AGE_HOURS: i64 = 24;
 #[derive(Clone)]
 pub struct TaskQueue {
     pub(crate) sender: mpsc::UnboundedSender<String>,
+    /// API 进程仅持久化 pending 任务，由独立 Worker 进程消费。
+    pub(crate) persist_only: bool,
+    /// 等待队列和执行中的任务全部结束，防止一次性 Worker 过早退出。
+    pub(crate) queued_or_running: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl TaskQueue {
     pub fn enqueue(&self, task_id: String) -> AppResult<()> {
+        if self.persist_only {
+            // 数据库记录已在 API 调用入队之前落盘；下一轮单独 Worker 恢复处理。
+            return Ok(());
+        }
+        self.queued_or_running.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.sender
             .send(task_id)
-            .map_err(|error| AppError::Internal(format!("任务入队失败: {error}")))
+            .map_err(|error| {
+                self.queued_or_running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                AppError::Internal(format!("任务入队失败: {error}"))
+            })
+    }
+
+    /// 等待工作线程处理完，而不是依赖 SQL pending 计数判断空闲。
+    pub async fn wait_for_idle(&self, timeout: std::time::Duration) -> AppResult<()> {
+        let start = std::time::Instant::now();
+        while self.queued_or_running.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            if start.elapsed() >= timeout {
+                return Err(AppError::Internal(
+                    "本轮 Worker 超过最大执行时间，任务将于下轮从 SQLite 恢复".into(),
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        Ok(())
     }
 }
 
 pub fn detached_queue() -> TaskQueue {
     let (sender, _receiver) = mpsc::unbounded_channel::<String>();
-    TaskQueue { sender }
+    TaskQueue { sender, persist_only: false, queued_or_running: Arc::default() }
+}
+
+pub fn persist_only_queue() -> TaskQueue {
+    let (sender, _receiver) = mpsc::unbounded_channel::<String>();
+    TaskQueue { sender, persist_only: true, queued_or_running: Arc::default() }
 }
 
 pub fn spawn_workers(state: AppState, worker_count: usize) -> TaskQueue {
@@ -59,6 +90,8 @@ pub fn spawn_workers(state: AppState, worker_count: usize) -> TaskQueue {
     let shared_receiver = Arc::new(tokio::sync::Mutex::new(receiver));
     let queue = TaskQueue {
         sender: sender.clone(),
+        persist_only: false,
+        queued_or_running: Arc::default(),
     };
 
     for index in 0..worker_count.max(1) {
@@ -115,6 +148,10 @@ pub fn spawn_workers(state: AppState, worker_count: usize) -> TaskQueue {
                         }
                     }
                 }
+                state.queue.queued_or_running.fetch_sub(
+                    1,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
             }
         });
     }
