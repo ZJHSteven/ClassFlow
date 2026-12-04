@@ -974,6 +974,39 @@ impl Repository {
         .await
     }
 
+    /// 仅保存已完成的分段转录与路径，不提前将整条任务宣布成功。
+    /// 课程 manifest/merged 的写入和临时文件清理仍可能失败；此时 SQLite
+    /// 保留 running/merging_course，重启后会从转录检查点安全继续。
+    pub async fn stage_task_artifacts(
+        &self,
+        task_id: &str,
+        update: TaskSuccessUpdate<'_>,
+    ) -> AppResult<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE tasks SET status=?, stage=?, transcript_text=?, transcript_json=?,
+                segment_markdown_path=?, segment_json_path=?, course_manifest_path=?,
+                merged_markdown_path=?, updated_at=?
+            WHERE id=?
+            "#,
+        )
+        .bind(TaskStatus::Running.as_str())
+        .bind(TaskStage::MergingCourse.as_str())
+        .bind(update.transcript_text)
+        .bind(update.transcript_json.to_string())
+        .bind(update.segment_markdown_path)
+        .bind(update.segment_json_path)
+        .bind(update.course_manifest_path)
+        .bind(update.merged_markdown_path)
+        .bind(&now)
+        .bind(task_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 只能在所有课程产物已经写完且清理完成之后调用。
     pub async fn mark_task_succeeded(
         &self,
         task_id: &str,
