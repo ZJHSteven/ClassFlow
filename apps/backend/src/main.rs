@@ -53,9 +53,13 @@ fn parse_config_env(contents: &str, values: &mut BTreeMap<String, String>) -> Re
             .split_once('=')
             .ok_or_else(|| AppError::Config("本地环境配置包含格式错误的一行".into()))?;
         if !key.starts_with("CLASSFLOW_")
-            || !key.bytes().all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == b'_')
+            || !key
+                .bytes()
+                .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == b'_')
         {
-            return Err(AppError::Config("本地环境配置只允许 CLASSFLOW_* 变量".into()));
+            return Err(AppError::Config(
+                "本地环境配置只允许 CLASSFLOW_* 变量".into(),
+            ));
         }
         let value = value.trim();
         let value = if value.len() >= 2
@@ -78,7 +82,9 @@ fn parse_config_env(contents: &str, values: &mut BTreeMap<String, String>) -> Re
 fn bootstrap_private_config() -> Result<(), AppError> {
     let working_dir = std::env::current_dir()?;
     #[cfg(windows)]
-    if working_dir.to_string_lossy().trim_end_matches(['\\', '/'])
+    if working_dir
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
         .eq_ignore_ascii_case(r"D:\AppData\ClassFlow\production")
         && !working_dir.join("cutover-approved.flag").exists()
     {
@@ -92,14 +98,21 @@ fn bootstrap_private_config() -> Result<(), AppError> {
         match std::fs::read_to_string(&path) {
             Ok(contents) => parse_config_env(&contents, &mut values)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(AppError::Io(format!("读取本地配置失败 {}: {error}", path.display()))),
+            Err(error) => {
+                return Err(AppError::Io(format!(
+                    "读取本地配置失败 {}: {error}",
+                    path.display()
+                )));
+            }
         }
     }
     for (key, value) in values {
         if std::env::var_os(&key).is_none() {
             // SAFETY: 只在同步 main 中、Tokio/其他应用线程启动之前操作进程环境，
             // 不执行外部命令、不打印凭据、不向机器级环境变量泄露认证信息。
-            unsafe { std::env::set_var(key, value); }
+            unsafe {
+                std::env::set_var(key, value);
+            }
         }
     }
     Ok(())
@@ -163,15 +176,29 @@ mod bootstrap_tests {
     #[test]
     fn windows_config_overrides_linux_without_interpreting_shell_text() {
         let mut variables = BTreeMap::new();
-        parse_config_env("CLASSFLOW_TASK_WORKER_COUNT=2\nCLASSFLOW_TEMP_ROOT=/linux/tmp\n", &mut variables)
-            .expect("源配置");
+        parse_config_env(
+            "CLASSFLOW_TASK_WORKER_COUNT=2\nCLASSFLOW_TEMP_ROOT=/linux/tmp\n",
+            &mut variables,
+        )
+        .expect("源配置");
         parse_config_env(
             "CLASSFLOW_TASK_WORKER_COUNT=4\nCLASSFLOW_TEMP_ROOT=\"D:/AppData/Path With Space\"\nCLASSFLOW_TEST_VALUE=$(whoami)\n",
             &mut variables,
         ).expect("Windows 配置");
-        assert_eq!(variables.get("CLASSFLOW_TASK_WORKER_COUNT").map(String::as_str), Some("4"));
-        assert_eq!(variables.get("CLASSFLOW_TEMP_ROOT").map(String::as_str), Some("D:/AppData/Path With Space"));
-        assert_eq!(variables.get("CLASSFLOW_TEST_VALUE").map(String::as_str), Some("$(whoami)"));
+        assert_eq!(
+            variables
+                .get("CLASSFLOW_TASK_WORKER_COUNT")
+                .map(String::as_str),
+            Some("4")
+        );
+        assert_eq!(
+            variables.get("CLASSFLOW_TEMP_ROOT").map(String::as_str),
+            Some("D:/AppData/Path With Space")
+        );
+        assert_eq!(
+            variables.get("CLASSFLOW_TEST_VALUE").map(String::as_str),
+            Some("$(whoami)")
+        );
         assert!(parse_config_env("PATH=malicious", &mut variables).is_err());
     }
 }
