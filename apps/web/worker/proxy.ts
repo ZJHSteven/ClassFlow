@@ -82,6 +82,16 @@ async function readJsonBody<T>(request: Request, maxBytes = 64_000): Promise<T> 
 async function handlePushApiRequest(request: Request, env: WorkerEnv): Promise<Response | null> {
   const url = new URL(request.url)
 
+  // workers.dev 的默认访问地址未必经过自定义域名的 Cloudflare Access 保护。
+  // 订阅注册/撤销/测试只允许通过正式的个人 PWA 域名，避免公开路由劫持唯一设备。
+  if ((url.pathname === '/api/push/subscriptions' || url.pathname === '/api/push/test')
+    && request.method !== 'GET') {
+    const expectedOrigin = new URL(env.CLASSFLOW_PUBLIC_ORIGIN || 'https://classflow.zjhstudio.com')
+    if (url.origin !== expectedOrigin.origin) {
+      return jsonResponse(403, '推送订阅管理仅允许通过受 Access 保护的正式 PWA 域名')
+    }
+  }
+
   if (url.pathname === '/api/push/config' && request.method === 'GET') {
     return new Response(JSON.stringify(getPushPublicConfig(env)), {
       headers: { 'content-type': 'application/json; charset=utf-8' },
@@ -593,6 +603,13 @@ export async function handleWorkerRequest(request: Request, env: WorkerEnv): Pro
   const pushResponse = await handlePushApiRequest(request, env)
   if (pushResponse) {
     return pushResponse
+  }
+
+  // 此接口包含 iPhone 的 endpoint/p256dh/auth，不允许通过公开的通用 API 代理
+  // 读取或更改。只允许 Worker 内部直接向 Windows 后端发带服务凭据的请求。
+  // 否则 workers.dev 公网访问者可能借代理自动添加的 Bearer Token 读取订阅密钥。
+  if (url.pathname.startsWith('/api/v1/push/subscriptions')) {
+    return jsonResponse(404, '接口不存在')
   }
 
   // 课程与任务产物一律由可信后端返回，R2不再是在线读取的唯一来源。

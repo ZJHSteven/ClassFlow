@@ -31,6 +31,20 @@ const defaultEnv: WorkerEnv = {
 }
 
 describe('worker proxy', () => {
+  it('默认 workers.dev 地址无法覆盖个人唯一推送订阅', async () => {
+    const response = await handleWorkerRequest(new Request('https://worker.example.com/api/push/subscriptions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ subscription: { endpoint: 'https://example.com/hijack' } }),
+    }), defaultEnv)
+    expect(response.status).toBe(403)
+  })
+  it('通用API代理不得暴露Windows本地设备订阅密钥', async () => {
+    const response = await handleWorkerRequest(
+      new Request('https://classflow.zjhstudio.com/api/v1/push/subscriptions'), defaultEnv,
+    )
+    expect(response.status).toBe(404)
+  })
   it('应该把 /api/* 请求转发到后端并追加 Authorization', async () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
