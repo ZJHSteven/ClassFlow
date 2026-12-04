@@ -94,11 +94,13 @@ fn bootstrap_private_config() -> Result<(), AppError> {
         let exe = std::fs::canonicalize(std::env::current_exe()?)?;
         let expected_exe = std::fs::canonicalize(r"D:\App\ClassFlow\backend.exe").ok();
         let is_production_exe = expected_exe.as_ref().is_some_and(|expected| {
-            exe.to_string_lossy().eq_ignore_ascii_case(&expected.to_string_lossy())
+            exe.to_string_lossy()
+                .eq_ignore_ascii_case(&expected.to_string_lossy())
         });
         if is_production_exe && !is_production_dir {
             return Err(AppError::Config(
-                "正式 ClassFlow 可执行文件必须从指定的生产数据目录启动，拒绝隐式创建第二份 SQLite".into(),
+                "正式 ClassFlow 可执行文件必须从指定的生产数据目录启动，拒绝隐式创建第二份 SQLite"
+                    .into(),
             ));
         }
         if is_production_dir && !working_dir.join("cutover-approved.flag").exists() {
