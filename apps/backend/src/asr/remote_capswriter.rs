@@ -36,6 +36,21 @@ use super::{
     types::{AsrInput, AsrProgressEvent},
 };
 
+/// 判断CapsWriter是否在本机回环地址；此检查仅控制旧跨机提交限流。
+/// 解析真正的URL host，不能把127.0.0.1.example.org误当本机。
+fn is_loopback_gateway(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+}
+
 #[derive(Debug, Deserialize)]
 struct SubmitResponse {
     id: String,
@@ -67,11 +82,11 @@ struct CapsWriterResult {
 pub struct RemoteCapsWriterAsrProvider {
     config: Arc<AppConfig>,
     client: Client,
-    /// 只限制“把 M4A 推到 Windows Gateway”这一小段，不限制后续 job 轮询。
+    /// 仅限制历史上N1跨校园网提交音频的情形，不限制本机回环或后续job轮询。
     ///
     /// Gateway 本身只有一个 ASR worker，但可以同时保存多个 queued job；因此最合理的
-    /// 并发边界是：上传按 `upload_concurrency` 控制（生产为 1），上传拿到 job id 后立即
-    /// 释放 permit，第二个任务可以继续上传并排到 Gateway 队列里，而不必等第一个 45 分钟
+    /// 旧跨机并发边界由 `upload_concurrency` 控制；本机回环跳过该锁。
+    /// 提交后拿到job id就释放跨机permit，后续任务排到Gateway队列里。
     /// 课程整段转写结束。
     upload_semaphore: Arc<Semaphore>,
 }
@@ -125,9 +140,16 @@ impl RemoteCapsWriterAsrProvider {
     }
 
     async fn submit_audio(&self, input: &AsrInput, idempotency_key: &str) -> AppResult<String> {
-        let _upload_permit = self.upload_semaphore.acquire().await.map_err(|error| {
-            AppError::Internal(format!("远端 CapsWriter 上传并发锁已关闭: {error}"))
-        })?;
+        // 同机音频通过127.0.0.1传递，无N100上行限制；工作并发由Daemon课程
+        // 上限和CapsWriter队列控制，不能再套旧的跨机上传限流。
+        // 旧的非回环跨机部署仍按原来的上传信号量保护网络链路。
+        let _upload_permit = if is_loopback_gateway(self.base_url()) {
+            None
+        } else {
+            Some(self.upload_semaphore.acquire().await.map_err(|error| {
+                AppError::Internal(format!("CapsWriter 音频提交并发锁已关闭: {error}"))
+            })?)
+        };
         let metadata = fs::metadata(&input.audio_path).await.map_err(|error| {
             AppError::Io(format!(
                 "读取远端 CapsWriter 输入文件元数据失败: path={}, error={error}",
