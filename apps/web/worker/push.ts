@@ -5,18 +5,13 @@
  * 1. 浏览器只负责登记标准 PushSubscription，不接触 VAPID 私钥。
  * 2. ClassFlow backend 继续使用现有 stage_events outbox，并把高信号事件 POST 到 Worker。
  * 3. 正式使用 D1 存储订阅：每个 endpoint 单独 upsert/delete，避免 R2 单 JSON 并发覆盖。
- * 4. 迁移期允许在没有 PUSH_DB 时回退旧 R2；待正式 D1 读写/订阅迁移验收后清除旧路径。
+ * 4. 若 D1 不可用，应明确报错并保留待通知事件，绝不静默退回已经退役的 R2。
  *
  * Worker 无需在 Windows 常驻；Windows 后端只提交状态事件，由 Cloudflare 推送。
  */
 import webpush from 'web-push'
 
-import type { R2BucketLike } from './proxy'
-
-const SUBSCRIPTIONS_KEY = '_system/web-push/subscriptions.v1.json'
-
 export interface PushEnv {
-  ARTIFACTS?: R2BucketLike
   PUSH_DB?: D1PushDatabase
   VAPID_PUBLIC_KEY?: string
   VAPID_PRIVATE_KEY?: string
@@ -91,9 +86,9 @@ interface DeclarativePushPayload {
   }
 }
 
-function requireStore(env: PushEnv): R2BucketLike {
-  if (!env.ARTIFACTS) throw new Error('ClassFlow Worker 未绑定 ARTIFACTS R2')
-  return env.ARTIFACTS
+function requirePushDb(env: PushEnv): D1PushDatabase {
+  if (!env.PUSH_DB) throw new Error('Cloudflare D1 PUSH_DB 未配置，Web Push 无法保存订阅')
+  return env.PUSH_DB
 }
 
 function requirePushConfig(env: PushEnv) {
@@ -130,51 +125,22 @@ async function idForEndpoint(endpoint: string): Promise<string> {
 }
 
 async function readStore(env: PushEnv): Promise<SubscriptionStore> {
-  if (env.PUSH_DB) {
-    // D1 每行保存一个 endpoint，避免两个手机同时登记时整份 JSON 被最后写入者覆盖。
-    const result = await env.PUSH_DB.prepare(
-      'SELECT id, endpoint, p256dh, auth, expiration_time, user_agent, created_at, updated_at FROM push_subscriptions',
-    ).bind().all<PushRow>()
-    return {
-      version: 1,
-      subscriptions: result.results.map(row => ({
-        id: row.id,
-        endpoint: row.endpoint,
-        keys: { p256dh: row.p256dh, auth: row.auth },
-        expirationTime: row.expiration_time,
-        userAgent: row.user_agent,
-        createdAt: row.created_at,
-        updatedAt: row.updated_at,
-      })),
-    }
+  // D1 数据库是唯一订阅来源：无需 R2 绑定/JSON 双写，也不会发生全量覆盖竞态。
+  const result = await requirePushDb(env).prepare(
+    'SELECT id, endpoint, p256dh, auth, expiration_time, user_agent, created_at, updated_at FROM push_subscriptions',
+  ).bind().all<PushRow>()
+  return {
+    version: 1,
+    subscriptions: result.results.map(row => ({
+      id: row.id,
+      endpoint: row.endpoint,
+      keys: { p256dh: row.p256dh, auth: row.auth },
+      expirationTime: row.expiration_time,
+      userAgent: row.user_agent,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    })),
   }
-  const object = await requireStore(env).get(SUBSCRIPTIONS_KEY)
-  if (!object) return { version: 1, subscriptions: [] }
-
-  try {
-    const raw = new TextDecoder().decode(await object.arrayBuffer())
-    const parsed = JSON.parse(raw) as Partial<SubscriptionStore>
-    if (parsed.version !== 1 || !Array.isArray(parsed.subscriptions)) {
-      return { version: 1, subscriptions: [] }
-    }
-    return {
-      version: 1,
-      subscriptions: parsed.subscriptions.filter((item): item is StoredPushSubscription =>
-        Boolean(item && typeof item.endpoint === 'string' && item.keys?.p256dh && item.keys?.auth),
-      ),
-    }
-  }
-  catch {
-    // 损坏的订阅文件不能让整个 ClassFlow Worker 失效；返回空集合后由下一次登记重建。
-    return { version: 1, subscriptions: [] }
-  }
-}
-
-async function writeStore(env: PushEnv, store: SubscriptionStore): Promise<void> {
-  const bytes = new TextEncoder().encode(JSON.stringify(store))
-  await requireStore(env).put(SUBSCRIPTIONS_KEY, bytes.buffer, {
-    httpMetadata: { contentType: 'application/json; charset=utf-8' },
-  })
 }
 
 export async function upsertPushSubscription(
@@ -183,58 +149,30 @@ export async function upsertPushSubscription(
   userAgent?: string | null,
 ) {
   assertSubscription(input)
-  if (env.PUSH_DB) {
-    const now = new Date().toISOString()
-    const id = await idForEndpoint(input.endpoint)
-    // 冲突时不更改 created_at 和 id，避免重新授权时产生重复订阅。
-    await env.PUSH_DB.prepare(
-      'INSERT INTO push_subscriptions (id, endpoint, p256dh, auth, expiration_time, user_agent, created_at, updated_at) '
-      + 'VALUES (?, ?, ?, ?, ?, ?, ?, ?) '
-      + 'ON CONFLICT(endpoint) DO UPDATE SET '
-      + 'p256dh=excluded.p256dh, auth=excluded.auth, expiration_time=excluded.expiration_time, '
-      + 'user_agent=COALESCE(excluded.user_agent, push_subscriptions.user_agent), updated_at=excluded.updated_at',
-    ).bind(id, input.endpoint, input.keys.p256dh, input.keys.auth,
-      input.expirationTime ?? null, userAgent?.slice(0, 512) ?? null, now, now).run()
-    const count = await env.PUSH_DB.prepare('SELECT count(*) AS count FROM push_subscriptions')
-      .bind().first<{ count: number }>()
-    return { id, subscriptionCount: count?.count ?? 0 }
-  }
-  const store = await readStore(env)
+  const db = requirePushDb(env)
   const now = new Date().toISOString()
-  const existing = store.subscriptions.find((item) => item.endpoint === input.endpoint)
-  const id = existing?.id ?? await idForEndpoint(input.endpoint)
-  const record: StoredPushSubscription = {
-    ...input,
-    id,
-    userAgent: userAgent?.slice(0, 512) ?? existing?.userAgent ?? null,
-    createdAt: existing?.createdAt ?? now,
-    updatedAt: now,
-  }
-
-  store.subscriptions = [
-    ...store.subscriptions.filter((item) => item.endpoint !== input.endpoint),
-    record,
-  ]
-  await writeStore(env, store)
-  return { id, subscriptionCount: store.subscriptions.length }
+  const id = await idForEndpoint(input.endpoint)
+  // 按端点幂等更新，created_at 保持初次值；并发订阅不会互相覆盖。
+  await db.prepare(
+    'INSERT INTO push_subscriptions (id, endpoint, p256dh, auth, expiration_time, user_agent, created_at, updated_at) '
+    + 'VALUES (?, ?, ?, ?, ?, ?, ?, ?) '
+    + 'ON CONFLICT(endpoint) DO UPDATE SET '
+    + 'p256dh=excluded.p256dh, auth=excluded.auth, expiration_time=excluded.expiration_time, '
+    + 'user_agent=COALESCE(excluded.user_agent, push_subscriptions.user_agent), updated_at=excluded.updated_at',
+  ).bind(id, input.endpoint, input.keys.p256dh, input.keys.auth,
+    input.expirationTime ?? null, userAgent?.slice(0, 512) ?? null, now, now).run()
+  const count = await db.prepare('SELECT count(*) AS count FROM push_subscriptions')
+    .bind().first<{ count: number }>()
+  return { id, subscriptionCount: count?.count ?? 0 }
 }
 
 export async function deletePushSubscription(env: PushEnv, endpoint: string) {
-  if (env.PUSH_DB) {
-    const result = await env.PUSH_DB.prepare('DELETE FROM push_subscriptions WHERE endpoint=?')
-      .bind(endpoint).run()
-    const count = await env.PUSH_DB.prepare('SELECT count(*) AS count FROM push_subscriptions')
-      .bind().first<{ count: number }>()
-    return { deleted: (result.meta?.changes ?? 0) > 0, subscriptionCount: count?.count ?? 0 }
-  }
-  const store = await readStore(env)
-  const next = store.subscriptions.filter((item) => item.endpoint !== endpoint)
-  const deleted = next.length !== store.subscriptions.length
-  if (deleted) {
-    store.subscriptions = next
-    await writeStore(env, store)
-  }
-  return { deleted, subscriptionCount: next.length }
+  const db = requirePushDb(env)
+  const result = await db.prepare('DELETE FROM push_subscriptions WHERE endpoint=?')
+    .bind(endpoint).run()
+  const count = await db.prepare('SELECT count(*) AS count FROM push_subscriptions')
+    .bind().first<{ count: number }>()
+  return { deleted: (result.meta?.changes ?? 0) > 0, subscriptionCount: count?.count ?? 0 }
 }
 
 function asWebPushSubscription(record: StoredPushSubscription): webpush.PushSubscription {
@@ -410,19 +348,10 @@ export async function dispatchStageEvent(env: PushEnv, event: StageEventWebhookP
     }
   }
 
-  if (deadEndpoints.size > 0) {
-    if (env.PUSH_DB) {
-      for (const endpoint of deadEndpoints) {
-        // 删除单行而不重新写入订阅全集，不会覆盖并发注册的新设备。
-        await env.PUSH_DB.prepare('DELETE FROM push_subscriptions WHERE endpoint=?')
-          .bind(endpoint).run()
-      }
-    } else {
-      store.subscriptions = store.subscriptions.filter(
-        (item) => !deadEndpoints.has(item.endpoint),
-      )
-      await writeStore(env, store)
-    }
+  for (const endpoint of deadEndpoints) {
+    // D1 删除单行，无整份 JSON 回写，也不会覆盖同时注册的设备。
+    await requirePushDb(env).prepare('DELETE FROM push_subscriptions WHERE endpoint=?')
+      .bind(endpoint).run()
   }
 
   // 只要还有活订阅但某台设备发送失败，就向 backend 返回失败，让现有 outbox 退避重试。

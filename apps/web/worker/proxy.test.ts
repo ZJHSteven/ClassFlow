@@ -22,41 +22,9 @@ class MemoryEmailBinding {
   }
 }
 
-class MemoryR2Object {
-  constructor(
-    private readonly bytes: Uint8Array,
-    public readonly httpMetadata?: { contentType?: string },
-  ) {}
-
-  async arrayBuffer() {
-    return this.bytes.buffer.slice(
-      this.bytes.byteOffset,
-      this.bytes.byteOffset + this.bytes.byteLength,
-    )
-  }
-}
-
-class MemoryR2Bucket {
-  private readonly objects = new Map<string, MemoryR2Object>()
-
-  async get(key: string) {
-    return this.objects.get(key) ?? null
-  }
-
-  async put(key: string, value: ArrayBuffer, options?: { httpMetadata?: { contentType?: string } }) {
-    this.objects.set(key, new MemoryR2Object(new Uint8Array(value), options?.httpMetadata))
-  }
-
-  async delete(key: string) {
-    this.objects.delete(key)
-  }
-}
-
 const defaultEnv: WorkerEnv = {
   BACKEND_BASE_URL: 'https://backend.example.com',
   BACKEND_TOKEN: 'secret-token',
-  ARTIFACT_PROXY_TOKEN: 'artifact-token',
-  ARTIFACTS: new MemoryR2Bucket(),
   ASSETS: {
     fetch: vi.fn(async () => new Response('asset', { status: 200 })),
   },
@@ -120,39 +88,17 @@ describe('worker proxy', () => {
     expect(body.error).toContain('BACKEND_TOKEN')
   })
 
-  it('应该允许后端通过 Worker 私有接口写入并读取 R2 产物', async () => {
-    const putResponse = await handleWorkerRequest(
-      new Request('https://worker.example.com/__classflow/artifacts/segments/demo.md', {
-        method: 'PUT',
-        headers: {
-          Authorization: 'Bearer artifact-token',
-          'Content-Type': 'text/markdown; charset=utf-8',
-        },
-        body: '# demo',
-      }),
-      defaultEnv,
-    )
-    expect(putResponse.status).toBe(204)
-
-    const getResponse = await handleWorkerRequest(
-      new Request('https://worker.example.com/__classflow/artifacts/segments/demo.md', {
-        headers: {
-          Authorization: 'Bearer artifact-token',
-        },
-      }),
-      defaultEnv,
-    )
-    expect(getResponse.status).toBe(200)
-    expect(getResponse.headers.get('content-type')).toContain('text/markdown')
-    expect(await getResponse.text()).toBe('# demo')
-  })
-
-  it('应该拒绝未携带正确私有 token 的产物请求', async () => {
-    const response = await handleWorkerRequest(
-      new Request('https://worker.example.com/__classflow/artifacts/segments/demo.md'),
-      defaultEnv,
-    )
-    expect(response.status).toBe(401)
+  it('旧 R2 私有存储接口已退役，读写均不再访问 R2', async () => {
+    for (const method of ['GET', 'PUT', 'DELETE']) {
+      const response = await handleWorkerRequest(
+        new Request('https://worker.example.com/__classflow/artifacts/segments/demo.md', {
+          method,
+          body: method === 'PUT' ? '# demo' : undefined,
+        }),
+        defaultEnv,
+      )
+      expect(response.status).toBe(410)
+    }
   })
 
   it('应该只允许 backend token 调用课堂摘要邮件接口并转交 Email Service', async () => {
@@ -358,8 +304,6 @@ describe('worker proxy', () => {
 
   it('课程产物透传后端，支持N100 R2及Windows Local而不经Worker直接读取R2', async () => {
     // 若前端仍直接读R2，此测试会从旧缓存返回错误正文；正确实现只信任后端。
-    await defaultEnv.ARTIFACTS?.put('courses/demo/course.md',
-      new TextEncoder().encode('# stale R2 copy').buffer)
     const fetchMock = vi.fn(async () => new Response('# current backend course',
       { status: 200, headers: { 'content-type': 'text/markdown; charset=utf-8' } }))
     vi.stubGlobal('fetch', fetchMock)

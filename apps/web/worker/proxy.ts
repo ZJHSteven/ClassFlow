@@ -26,27 +26,6 @@ export interface AssetBindingLike {
   fetch(request: Request): Promise<Response>
 }
 
-export interface R2ObjectLike {
-  arrayBuffer(): Promise<ArrayBuffer>
-  httpMetadata?: {
-    contentType?: string
-  }
-}
-
-export interface R2BucketLike {
-  get(key: string): Promise<R2ObjectLike | null>
-  put(
-    key: string,
-    value: ArrayBuffer,
-    options?: {
-      httpMetadata?: {
-        contentType?: string
-      }
-    },
-  ): Promise<unknown>
-  delete(key: string): Promise<void>
-}
-
 export interface PublicNotesEnv {
   NOTES_PUBLIC_REPO?: string
 }
@@ -67,8 +46,6 @@ export interface WorkerEnv extends PublicNotesEnv, PushEnv {
   BACKEND_TOKEN: string
   CF_ACCESS_CLIENT_ID?: string
   CF_ACCESS_CLIENT_SECRET?: string
-  ARTIFACT_PROXY_TOKEN?: string
-  ARTIFACTS?: R2BucketLike
   SUMMARY_EMAIL?: SendEmailBindingLike
   SUMMARY_EMAIL_TO?: string
   VAPID_PUBLIC_KEY?: string
@@ -85,10 +62,6 @@ function jsonResponse(status: number, error: string) {
       'content-type': 'application/json; charset=utf-8',
     },
   })
-}
-
-function unauthorizedArtifactResponse() {
-  return jsonResponse(401, '未通过 Worker 产物接口鉴权。')
 }
 
 function backendBearerAuthorized(request: Request, env: WorkerEnv): boolean {
@@ -386,68 +359,6 @@ function buildBackendAuthHeaders(env: WorkerEnv, baseHeaders?: HeadersInit): Hea
   return headers
 }
 
-function readArtifactKeyFromPath(pathname: string): string {
-  const prefix = '/__classflow/artifacts/'
-  const rawKey = pathname.slice(prefix.length)
-  return rawKey
-    .split('/')
-    .filter(Boolean)
-    .map((segment) => decodeURIComponent(segment))
-    .join('/')
-}
-
-function isAuthorizedArtifactRequest(request: Request, env: WorkerEnv): boolean {
-  const token = request.headers.get('Authorization')?.replace(/^Bearer\s+/i, '').trim() ?? ''
-  return Boolean(env.ARTIFACT_PROXY_TOKEN) && token === env.ARTIFACT_PROXY_TOKEN
-}
-
-async function handleArtifactRequest(request: Request, env: WorkerEnv): Promise<Response> {
-  if (!env.ARTIFACTS || !env.ARTIFACT_PROXY_TOKEN) {
-    return jsonResponse(500, 'Worker 尚未配置 ARTIFACTS 或 ARTIFACT_PROXY_TOKEN。')
-  }
-
-  if (!isAuthorizedArtifactRequest(request, env)) {
-    return unauthorizedArtifactResponse()
-  }
-
-  const objectKey = readArtifactKeyFromPath(new URL(request.url).pathname)
-  if (!objectKey) {
-    return jsonResponse(400, '产物路径不能为空。')
-  }
-
-  if (request.method === 'GET') {
-    const object = await env.ARTIFACTS.get(objectKey)
-    if (!object) {
-      return jsonResponse(404, `产物不存在: ${objectKey}`)
-    }
-
-    return new Response(await object.arrayBuffer(), {
-      status: 200,
-      headers: {
-        'content-type': object.httpMetadata?.contentType ?? 'application/octet-stream',
-      },
-    })
-  }
-
-  if (request.method === 'PUT') {
-    const body = await request.arrayBuffer()
-    await env.ARTIFACTS.put(objectKey, body, {
-      httpMetadata: {
-        contentType: request.headers.get('content-type') ?? 'application/octet-stream',
-      },
-    })
-
-    return new Response(null, { status: 204 })
-  }
-
-  if (request.method === 'DELETE') {
-    await env.ARTIFACTS.delete(objectKey)
-    return new Response(null, { status: 204 })
-  }
-
-  return jsonResponse(405, `不支持的产物方法: ${request.method}`)
-}
-
 interface GithubTreeEntry {
   path?: string
   type?: string
@@ -669,7 +580,8 @@ export async function handleWorkerRequest(request: Request, env: WorkerEnv): Pro
     )
   }
   if (url.pathname.startsWith('/__classflow/artifacts/')) {
-    return handleArtifactRequest(request, env)
+    // 已确认 Windows Local 存储接管课程产物，旧 R2 私有通道不再允许访问。
+    return jsonResponse(410, 'R2 Artifact API 已退役，请通过 ClassFlow API 读取课程产物')
   }
   if (url.pathname === '/__classflow/email-summary') {
     return handleSummaryEmailRequest(request, env)

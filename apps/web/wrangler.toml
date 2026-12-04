@@ -7,12 +7,7 @@ compatibility_flags = [ "nodejs_compat" ]
 directory = "./dist"
 binding = "ASSETS"
 
-[[r2_buckets]]
-binding = "ARTIFACTS"
-bucket_name = "classflow-artifacts"
-
-# Web Push 改为 D1 每设备独立写入，避免 R2 订阅整份 JSON 并发覆盖。
-# R2 binding 暂留仅供历史课程产物读取；所有 Local/delta 验收后单独删绑定。
+# R2 已退役；课程源是 Windows 本地 Artifact，Push 订阅独立存入 D1。
 [[d1_databases]]
 binding = "PUSH_DB"
 database_name = "classflow-push"
