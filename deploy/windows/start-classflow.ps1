@@ -1,13 +1,17 @@
 <#
 .SYNOPSIS
-在 Windows 上加载专用环境配置并启动 ClassFlow 后端（支持 -Preflight）。
+Windows 用户级计划任务入口，按模式启动常驻 API、一次性 Worker 或登录检测。
 .DESCRIPTION
-服务程序由 NSSM 托管。此脚本读取受 ACL 保护的 backend.env，再按顺序应用
-windows-overrides.env；仅解析 KEY=VALUE，不执行配置中的脚本，也不输出凭据。
-运行目录必须包含 bin/backend.exe、config/backend.env、config/windows-overrides.env。
-注意：正式启动前必须先停止 N100 的生产实例并迁入最终 SQLite，避免双写。
+此脚本读取受 ACL 保护的 backend.env 与 windows-overrides.env；只解析 KEY=VALUE，
+绝不执行配置中的脚本，也不输出凭据。由 Windows 计划任务调度而非安装管理员服务。
+生产数据和程序隔离：D:\AppData\ClassFlow\production 与 D:\App\ClassFlow。
+未经过最终单主切换验收前，生产目录缺少 cutover-approved.flag 时禁止启动。
 .PARAMETER Root
 ClassFlow 的 Windows 生产或预演数据根目录。
+.PARAMETER Mode
+api / worker / auth / combined；常驻只运行 api，工作流程走 worker。
+.PARAMETER Executable
+可执行文件路径，默认使用 D:\App\ClassFlow\backend.exe；单测可传开发编译产物。
 .PARAMETER Preflight
 禁用已知后台自动扫描、Notes、通知等任务，绑定独立端口 18787。
 即使开启此开关，也只能用没有 pending/running 任务的独立数据库预演。
@@ -15,11 +19,23 @@ ClassFlow 的 Windows 生产或预演数据根目录。
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$Root,
+    [ValidateSet('api','worker','auth','combined')]
+    [string]$Mode = 'api',
+    [string]$Executable = 'D:\App\ClassFlow\backend.exe',
     [switch]$Preflight
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $Root = [IO.Path]::GetFullPath($Root)
+
+# 防止在 N100 仍是主节点期间被用户登录计划任务意外唤醒，产生双重写入者。
+# 正式切换时由验收流程在停 N100、最终数据校验后才写入批准标记。
+$productionRoot = [IO.Path]::GetFullPath('D:\AppData\ClassFlow\production')
+if ($Root.TrimEnd('\') -ieq $productionRoot.TrimEnd('\') -and -not $Preflight) {
+    if (-not (Test-Path -LiteralPath (Join-Path $Root 'cutover-approved.flag'))) {
+        throw '生产切换尚未批准：N100仍可能运行，拒绝启动Windows正式ClassFlow'
+    }
+}
 
 # 不使用 Invoke-Expression：环境文件可能保存访问令牌，必须严格当普通数据解析。
 function Import-ClassFlowEnvFile {
@@ -65,11 +81,18 @@ if ($Preflight) {
     }
 }
 
-# NSSM 管理 PowerShell 父进程，直接等待 Rust 后端退出并返回退出码供自动恢复。
-$binary = Join-Path $Root 'bin\backend.exe'
+# 进程直接运行（而不是 Start-Process 后立即退出），让 Windows 任务计划
+# 检测真正的 Rust 退出码、按错误重启，并保证 Worker 结束释放内存。
+$binary = [IO.Path]::GetFullPath($Executable)
 if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
     throw "后端可执行文件不存在：$binary"
 }
 Set-Location -LiteralPath $Root
-& $binary
+$modeArg = switch ($Mode) {
+    'api' { '--api' }
+    'worker' { '--worker-once' }
+    'auth' { '--auth-check' }
+    'combined' { '--combined' }
+}
+& $binary $modeArg
 exit $LASTEXITCODE
