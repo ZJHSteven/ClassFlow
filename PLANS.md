@@ -1,4 +1,20 @@
-# 2026-12-04 晚｜最新纠偏与实测状态
+# 2026-12-04 22:50｜本机ASR、课程聚合与音频归档专项核验（覆盖以下旧快照）
+
+**当下已确定的事实及对应处理**
+
+1. **三个独立并发层次**：Daemon最多同时运行10个不同 `course_key` 的课程Worker；同一课程Worker目前只顺序执行该课的多个MP4/ASR片段；每个aria2下载任务使用最多8路HTTP Range连接，这不是课程/ASR并发。CapsWriter Gateway当前HTTP异步队列只有一个实际处理job的GPU worker，提交10门课程不表示十份模型推理并行。
+2. **本机ASR提交不再额外限流**：Windows生产 `CLASSFLOW_REMOTE_CAPSWRITER_BASE_URL=http://127.0.0.1:6017`。源码曾有 `upload_semaphore` 及配置 `CLASSFLOW_UPLOAD_CONCURRENCY=4`，但它是**每个独立课程进程内**的锁，一个进程只有一个片段worker，本来也不是全部10门的全局限制。本轮代码再明确绕过本机回环的该锁，仅旧跨机配置继续限流。Gateway自身仍保留作业队列上限/串行转录。
+3. **展示用语修正**：历史SQLite状态 `uploading_audio` 必须保留，以兼容老任务重试和检查点，不能直接改掉DB状态枚举。前端统一显示“ASR转录/ASR排队”，隐藏本机过时的“上传进度”，后台CapsWriter本机阶段日志不再宣称上传阿里云OSS/远端ASR。CLI `--help` 已说明旧内部编码。
+4. **Notes聚合正确但粒度有限**：`course_key=semester|date|course|teacher`；同一日同老师的三节45分钟录播分成3个片段任务，再在该组产生一份完整ASR和一次Notes/摘要，必须等课表计划结束、完整片段齐备。当前不在组内并行三个ASR；如果同一天同科同师出现两次真正独立课堂，现有按日键可能误合并，未来需接课表场次标识或时间边界。
+5. **当前没有自动Forced Alignment**：CapsWriter Gateway支持 `timestamps=forced`，但ClassFlow POST `/v1/transcriptions` 未带这个参数；生产近期样本 `tokens=[] timestamps=[] duration_seconds=null`，不能虚构时间轴。RecorderHub CLI已有 `import-aligned`、`recording update --place/--purpose/--note` 等工具，但ClassFlow未调用，也没有自动归档状态/outbox。未来在存储安全保证下以原音频、原文、课表的准确时间/地点/用途/标签写入RecordHub；读取/写入幂等验证后才能释放原声素材。历史已被删的M4A只有源录像仍能取到时才可恢复音频及对齐；源视频已404的内容不能凭文本恢复。
+6. **缓存优良传统仍在**：源MP4提取并确认M4A后删除；拿到ASR并成功写入分段产物、合并稿、清理目录后删除M4A。失败时保留有价值的checkpoint，重试避免重新下载。目前生产临时jobs目录为空。但“三份Markdown各一份”的持久化去重仍未完成：依然保存segment.md、segment.json、manifest.json、merged/course.md，以及SQLite transcript_text/transcript_json、Notes/summary TEXT；不能当作已经改好。
+7. **归档改革的安全顺序**：先设计RecordHub幂等导入及音频/精准时间轴交接（可以选择异步强制对齐，不盲目增加每门课ASR负载），再确认每次课堂最终ASR.md、Notes.md、Summary.md三份和GitHub离线/Windows在线阅读，再清理不再需要的segments JSON/SQLite冗余正文/R2历史桶。原始旧R2对象和SQLite快照在全部哈希/数据校验通过前保留。
+
+**本轮范围**：完成并测试本机ASR限流/显示用语修复，保留兼容；RecorderHub自动入库及存储去重是独立后续里程碑，未经全链路验证不得声称已完成或提前删除媒体。
+
+---
+
+# 2026-12-04 晚｜最新纠偏与实测状态（旧快照）
 
 - Windows 系统只托管一个用户级任务 ClassFlow-Daemon，原 API/Worker/Auth 三项均已注销。Daemon 自身每600秒直接运行SmartClass轻量扫描，每3600秒检查登录；发现有待办课程才按需启动短寿命重型Worker，最多3门课程并行。同课互斥，处理完进程退出释放内存；有Notes/通知待办才运行临时housekeeping。用户明确不追求进程隔离，以最低常驻内存优先。
 - 正式Windows Daemon已运行，HTTP健康ok，375任务/157课程、SmartClass授权有效。空闲隔离测量工作集13.12MiB、私有4.79MiB；正式服务初期工作集18.09MiB、私有6.54MiB。Task Scheduler计划任务在异常退出一分钟后可重试，最多100次。
