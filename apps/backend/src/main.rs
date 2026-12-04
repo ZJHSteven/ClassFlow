@@ -87,9 +87,10 @@ fn bootstrap_private_config() -> Result<(), AppError> {
         // 比较判定“是否运行在生产目录”，否则可能绕过防双主哨兵。
         let actual = std::fs::canonicalize(&working_dir)?;
         let production = std::fs::canonicalize(r"D:\AppData\ClassFlow\production")?;
-        actual.to_string_lossy().eq_ignore_ascii_case(&production.to_string_lossy())
-    }
-        && !working_dir.join("cutover-approved.flag").exists()
+        actual
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&production.to_string_lossy())
+    } && !working_dir.join("cutover-approved.flag").exists()
     {
         return Err(AppError::Config(
             "尚未完成 N100→Windows 单主切换验收，拒绝启动生产实例".into(),
