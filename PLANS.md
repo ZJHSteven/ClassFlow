@@ -1,3 +1,10 @@
+# 2026-12-04：ClassFlow 校外验证与 Windows 生产迁移计划
+
+- 校外阿里云服务器真实直连 Smart Class 普通 MP4 已通过；旧录像若校内外均 404，不能据此推断外网解禁日期。
+- 已验证 Windows 复用合法登录会话后执行真实 GetMyVideoList 认证、读取旧 SQLite 中 courses/tasks；N100 生产必须保持唯一写入者直到切换。
+- 迁移顺序：Windows Release/服务脚本和私有凭据预验收 → 冻结 N100 → 在线一致性 SQLite 最终备份与校验 → Windows 恢复最新数据 → 绑定现有 win-laptop Cloudflare Tunnel → 域名切换与读写、ASR、Notes 监测 → 回滚窗口结束后退役校园采集。
+- 迁移过程中禁止同时运行两端 Collector/Notes Publisher。此前 N1 迁回事项应在 Windows 切换后转为终止，而非与本项并行接管。
+
 # 2026-11-18 SmartClass 可空教师与登录误判修复计划
 - 事实：N1 14:19 起真实视频接口出现 null 教师字段，原版强类型 String 解析失败；14:41 N1 Session 更新，浏览器同接口返回 HTTP200 和 Success=true。
 - 修复：只为可选 Teachers 字段处理 null，保留其他非法类型报错。登录探针仍走真实视频接口鉴权，但改为验证服务端原始 API 响应，不受具体课程元数据序列化错误影响。

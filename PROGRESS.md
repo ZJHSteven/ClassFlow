@@ -1,3 +1,11 @@
+# 2026-12-04：校外访问与 Windows 预迁移
+
+- 北京公网 ECS 对真实 Smart Class 2025-11 至 2026-12 普通录像不经校园网可 HEAD 200 / Range 206；2025-03 至 10 的抽样录像连封面也在校园网与公网同时 404，无法反推实际开放外网的日期。2025-11-12 至 28 抽样 13 天校内外一致 200。
+- Windows Mihomo 通过 DevSpace Secrets Controller API 将运行态 TMU 从 tmu 切为 DIRECT，持久化选择同步更新；Windows 8MiB 测试约 5.07 秒。
+- N100 现有 SmartClass Session 经 SSH 加密复制到 Windows 用户私有目录，隔离 Windows Rust backend 的真实 GetMyVideoList 探针 authenticated=true。旧 12/02 SQLite (365 tasks) 校验完整，tasks/courses API 可读；N100 12/04 生产已达375 tasks，旧库只能作为预演，不得用于最终生产。
+- Windows 现有 win-laptop Cloudflare Tunnel healthy，127.0.0.1:6017 ASR 与 47832 Archive Bridge 都在监听；N100 仍是唯一生产后端，尚未修改 Cloudflare 正式路由。
+- 用户反馈风扇响时 Windows 没有正在运行的 ClassFlow 后端/转录进程；观察到 DSH-Test Vitest、ProxyWeaver Wrangler 多个 Node 进程占用大量 CPU，之前运行过的 Rust 构建可能造成短时负载。
+
 # 2026-11-19｜11月18日两堂课堂 Notes 断点恢复
 - 医学人口学：11月18日18:00–19:40两段ASR已成功，原整堂Notes Job已completed且正文已经写入N1（29082字符）。原标题任务因API cooldown在尚未发出正式标题回复时失败；经精确核对原Actor的4次记录和canonical，利用新幂等Key只补一次标题，完成《人口老龄化与健康挑战》并在N1备份数据库后安全回填。ClassFlow自动完成v2摘要（1226字符）、GitHub Notes发布与邮件投递，11:31:33记录最终状态succeeded。
 - 神经系统：11月18日13:30–16:15三段ASR全部已完成；旧Notes原Job accepted但final只保存7394字符、status=in_progress且endTurn=0，完整性不足。用户授权从Notes重做，保留原会话与Actor记录，不重做ASR；从原队列保留的完整课堂ASR（30656字符）重新提交新幂等键 notes:recovery:1，得到独立新Conversation。新Job已completed，canonical Assistant final 63221字符且finished_successfully/endTurn=1、finishType=stop。
