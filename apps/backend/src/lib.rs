@@ -35,8 +35,8 @@ pub mod routes;
 pub mod schedule;
 pub mod smartclass;
 pub mod smartclass_session;
-pub mod supervisor;
 pub mod summary_email;
+pub mod supervisor;
 pub mod worker;
 
 pub use app::{

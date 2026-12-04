@@ -172,7 +172,11 @@ fn main() -> Result<(), AppError> {
         .enable_all()
         .build()
         .map_err(|error| AppError::Internal(format!("Tokio Runtime 初始化失败: {error}")))?;
-    let course_key = if mode == "course" { Some(args[1].clone()) } else { None };
+    let course_key = if mode == "course" {
+        Some(args[1].clone())
+    } else {
+        None
+    };
     runtime.block_on(async_main(mode, course_key.as_deref()))
 }
 

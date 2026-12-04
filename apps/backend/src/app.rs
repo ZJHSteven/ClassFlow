@@ -99,11 +99,16 @@ pub async fn run_daemon(config: AppConfig) -> AppResult<()> {
     crate::supervisor::spawn_supervisor(state.repo.clone(), state.config.clone());
     let router = build_app(state.clone());
     let listener = tokio::net::TcpListener::bind(state.config.bind_addr).await?;
-    info!("ClassFlow Daemon 常驻：HTTP API + 内部调度器，监听 {}", state.config.bind_addr);
+    info!(
+        "ClassFlow Daemon 常驻：HTTP API + 内部调度器，监听 {}",
+        state.config.bind_addr
+    );
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await
-        .map_err(|error| crate::error::AppError::Internal(format!("Daemon HTTP 服务异常退出: {error}")))?;
+        .map_err(|error| {
+            crate::error::AppError::Internal(format!("Daemon HTTP 服务异常退出: {error}"))
+        })?;
     Ok(())
 }
 
@@ -161,7 +166,10 @@ pub async fn run_course_worker(mut config: AppConfig, course_key: &str) -> AppRe
     for task_id in state.repo.list_pending_ids_for_course(course_key).await? {
         state.queue.enqueue(task_id)?;
     }
-    state.queue.wait_for_idle(std::time::Duration::from_secs(4 * 60 * 60)).await?;
+    state
+        .queue
+        .wait_for_idle(std::time::Duration::from_secs(4 * 60 * 60))
+        .await?;
     info!("课程独立 Worker 完成并释放内存: course_key={course_key}");
     Ok(())
 }

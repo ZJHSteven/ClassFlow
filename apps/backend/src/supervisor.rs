@@ -82,7 +82,9 @@ pub fn spawn_supervisor(repo: Repository, config: Arc<AppConfig>) {
         let mut housekeeping = false;
         let mut auth_running = false;
 
-        info!("ClassFlow 内部调度器已启动：课程扫描10分钟，认证检查60分钟，课程并行上限={max_concurrent}");
+        info!(
+            "ClassFlow 内部调度器已启动：课程扫描10分钟，认证检查60分钟，课程并行上限={max_concurrent}"
+        );
         loop {
             tokio::select! {
                 _ = poll.tick() => {

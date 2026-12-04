@@ -590,7 +590,10 @@ impl Repository {
         )
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.into_iter().map(|row| row.get::<String, _>("course_key")).collect())
+        Ok(rows
+            .into_iter()
+            .map(|row| row.get::<String, _>("course_key"))
+            .collect())
     }
 
     /// 仅恢复已经通过文件锁确认“本课程没有其他 Worker”的运行中任务。
@@ -616,7 +619,10 @@ impl Repository {
         .bind(course_key)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.into_iter().map(|row| row.get::<String, _>("id")).collect())
+        Ok(rows
+            .into_iter()
+            .map(|row| row.get::<String, _>("id"))
+            .collect())
     }
 
     /// 后端启动前把“上一次进程突然停止时残留的 running”归一化为 queued。
