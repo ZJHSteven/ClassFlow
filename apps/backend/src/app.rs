@@ -148,6 +148,11 @@ async fn run_server_role(config: AppConfig, api_only: bool) -> AppResult<()> {
 /// API 进程可以继续接收新任务，只会写入 SQLite；下一轮从数据库找待处理任务。
 pub async fn run_worker_once(config: AppConfig) -> AppResult<()> {
     init_tracing();
+    // OS 文件锁在进程异常退出后自动释放；只依赖 Windows 任务计划的 IgnoreNew
+    // 仍不足以阻止有人从终端手动启动第二个 Worker。
+    // 锁与共享临时目录同址，API/Worker 使用同一套 production 环境配置。
+    tokio::fs::create_dir_all(&config.temp_root).await?;
+    let _worker_lock = acquire_worker_lock(&config.temp_root)?;
     let state = build_state_with_mode(config, true).await?;
     cleanup_stale_temp_dirs(
         &state.config.temp_root.join("jobs"),
@@ -165,7 +170,7 @@ pub async fn run_worker_once(config: AppConfig) -> AppResult<()> {
         }
     }
     // 任务可能耗时几十分钟，不因下一次计划任务触发就强制杀死本轮下载。
-    // Windows IgnoreNew + 文件锁双重保证不会同时运行两个工作进程。
+    // Windows IgnoreNew + OS 文件锁双重保证不会同时运行两个工作进程。
     state
         .queue
         .wait_for_idle(std::time::Duration::from_secs(4 * 60 * 60))
@@ -184,6 +189,24 @@ pub async fn run_worker_once(config: AppConfig) -> AppResult<()> {
     }
     info!("独立 Worker 本轮工作完成，正常退出");
     Ok(())
+}
+
+/// Windows 和 Linux 都使用内核提供的文件锁，自动随句柄释放。
+/// 不使用 create_new 的“锁文件是否存在”作为判据，否则意外断电会永久卡住任务。
+fn acquire_worker_lock(temp_root: &std::path::Path) -> AppResult<std::fs::File> {
+    use std::fs::OpenOptions;
+    let lock_file = temp_root.join("classflow-worker.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&lock_file)?;
+    file.try_lock().map_err(|error| {
+        crate::error::AppError::Config(format!(
+            "本机已经有 ClassFlow Worker 在运行，拒绝双实例：{} ({error})",
+            lock_file.display()
+        ))
+    })?;
+    Ok(file)
 }
 
 pub fn build_app(state: AppState) -> Router {
