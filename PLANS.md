@@ -1,3 +1,11 @@
+# 2026-12-04 晚｜最新纠偏与实测状态
+
+- Windows 系统只托管一个用户级任务 ClassFlow-Daemon，原 API/Worker/Auth 三项均已注销。Daemon 自身每600秒直接运行SmartClass轻量扫描，每3600秒检查登录；发现有待办课程才按需启动短寿命重型Worker，最多3门课程并行。同课互斥，处理完进程退出释放内存；有Notes/通知待办才运行临时housekeeping。用户明确不追求进程隔离，以最低常驻内存优先。
+- 正式Windows Daemon已运行，HTTP健康ok，375任务/157课程、SmartClass授权有效。空闲隔离测量工作集13.12MiB、私有4.79MiB；正式服务初期工作集18.09MiB、私有6.54MiB。Task Scheduler计划任务在异常退出一分钟后可重试，最多100次。
+- Web Push 的设备订阅可能不定期变更，和VAPID固定服务密钥不同，但并非OAuth按固定时间轮换。唯一iPhone的 endpoint/p256dh/auth 存Windows SQLite单槽，允许手机重新注册覆盖。Cloudflare Worker无状态发送，读取采用CF Access加Bearer鉴权。公网注册HTTP201、实际Push测试HTTP200，Worker f16c61d9无D1/R2绑定。Cloudflare账户列出的数据库中classflow-push已不存在。默认workers.dev地址不允许注册；通用API代理禁止读取订阅密钥。
+- 旧N100 502/524失败共17条需要补跑；已重试2条（12月4日神经系统、11月30日实验诊断学），API接受HTTP202且保留pending。手工PowerShell启动Worker遇中文course_key参数编码错误导致找不到课程但不丢数据；源码已改由Daemon传UTF8十六进制ASCII参数到course-worker，更新CLI帮助并测试，Release构建中。成功验证2条后才批量重试剩余15条。旧8条缺录像/资源404与2条阿里云SUCCESS_WITH_NO_VALID_FRAGMENT均不自动重试。
+- 986个R2历史实体已校验迁Windows，后续仍需整理为每课ASR Markdown、Notes Markdown、摘要Markdown各一份，并将真实音频与时间轴交RecordHub。旧JSON与SQLite大字段在安全导入和完整性验收之前不得清理。
+
 # 2026-12-04 21:45 用户纠正｜单系统守护任务、内部调度与业务存储单份
 
 **覆盖今晚旧三计划任务设计的最新明确决策**：
