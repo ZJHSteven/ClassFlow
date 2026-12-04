@@ -7,8 +7,11 @@ compatibility_flags = [ "nodejs_compat" ]
 directory = "./dist"
 binding = "ASSETS"
 
-# R2 和 D1 均已退役。唯一 iPhone 的订阅放在 Worker Secret
-# PUSH_SUBSCRIPTION_JSON，不能将 endpoint/auth 提交进公开 Git 仓库。
+# R2 已退役；课程源是 Windows 本地 Artifact，Push 订阅独立存入 D1。
+[[d1_databases]]
+binding = "PUSH_DB"
+database_name = "classflow-push"
+database_id = "50be957e-e466-401f-8635-e2d263a67f1f"
 
 # 课堂摘要只允许从固定的 ClassFlow 发件地址发送。收件 Gmail 不写入仓库，
 # 由生产 Worker secret SUMMARY_EMAIL_TO 提供。
