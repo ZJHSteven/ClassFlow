@@ -1,5 +1,6 @@
 # 2026-12-04 22:50+｜本机CapsWriter、课堂合并、Forced Align、RecordHub核验
 
+- **最新部署验收**：本机ASR回环免旧上传限流+UI术语更改已部署。Rust 100库单测、2 CLI单测、11 API集成测试通过；Release 正式程序 `D:\App\ClassFlow\backend.exe` SHA256=`73399D614404EE4D4EA6309DA9CE770951F27B73EC64281533B7725C5DEB3944`，唯一 `ClassFlow-Daemon` 计划任务 Running、HTTP健康ok、工作集18.38MiB/私有6.59MiB。前端45测试+build+lint通过，Cloudflare Worker版本 `33c180f7-2fd8-4499-9f66-87ea16fb4d77` 已部署，公网JS与本地构建SHA256一致，检查“ASR 转录/ASR 排队”存在、“上传进度”不存在。GitHub main 已推到 `1b6c801`，CI排队执行。更改后尚未用10条真实课程进行满载压力测试。
 - Windows唯一生产 ClassFlow-Daemon 目前支持最多10个 `course_key` 并行，空闲不拉起课程Worker；每个 `course_key` 对应当日同学期/同科/同老师的一次课程聚合，三节45分钟录像当三个segment处理，但Notes/摘要只生成一次。组内segment仍串行ASR。如同一天同科同师有两次独立课堂，当前按日聚合存在误合并风险，之后可用课表session-id处理。
 - 原 `CLASSFLOW_UPLOAD_CONCURRENCY=4` 是每个OS课程Worker进程内部 provider 的信号量，并非十门课程共享的全局四并发阀。每进程当前只有一个segment worker；本轮改为127.0.0.1/localhost/[::1]本机CapsWriter直接跳过旧跨校园网提交限流，只有非回环旧接口仍限流。CapsWriter Gateway自身HTTP队列只有一个真实转录Worker，提交10条不代表同时跑10份GPU推理。
 - 旧 `uploading_audio` SQLite/API状态名保留兼容失败重试；用户前端统一显示 ASR转录/排队，隐藏旧上传进度条；Windows主流程日志不再误称把M4A上传百炼OSS/远端ASR。CLI --help同步解释回环无限流与业务术语。前端45测试、build、lint均通过。Rust新增回环识别测试修复IPv6 URL方括号问题，100库单测+2 CLI+11 API集成测试通过。
